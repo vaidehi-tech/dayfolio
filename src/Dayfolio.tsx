@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import {
   LayoutDashboard, Grid3X3, SlidersHorizontal, Target, BookOpen, Trophy,
@@ -8,6 +8,8 @@ import {
 } from 'lucide-react'
 import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis, PieChart, Pie, Cell, RadarChart, PolarGrid, PolarAngleAxis, Radar } from 'recharts'
 import './dayfolio.css'
+import { daysInMonth, formatLocalDate, getCurrentClockSnapshot, isFutureDateInCurrentMonth, localDate, recentLocalDates } from './utils/dateHelpers'
+import { calculateStreak, toggleTaskCompletion } from './utils/calculations'
 
 type View = 'Overview' | 'Year in Pixels' | 'My Trackers' | 'Goals & Challenges' | 'Daily Journal' | 'My Achievements' | 'Growth Insights' | 'Settings'
 type Tracker = { id: string; name: string; category: string; color: string; icon: string; target: number; entries: Record<string, number> }
@@ -24,7 +26,7 @@ const nav = [
 ] as const
 
 const moodColors: Record<string, string> = { Amazing: '#829B83', Happy: '#F0DFA5', Neutral: '#B9A5CC', Sad: '#AAB7C8', Stressed: '#E8B9A7' }
-const localDate = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`
+const INITIAL_CLOCK = getCurrentClockSnapshot()
 
 function demoData(): AppData {
   const today = new Date()
@@ -65,15 +67,44 @@ function App() {
     } catch { return demoData() }
   })
   const [view, setView] = useState<View>('Overview')
-  const [year, setYear] = useState(new Date().getFullYear())
+  const [clock, setClock] = useState(INITIAL_CLOCK)
+  const [year, setYear] = useState(INITIAL_CLOCK.year)
   const [checkIn, setCheckIn] = useState(false)
   const [selectedMood, setSelectedMood] = useState('Happy')
   const [toast, setToast] = useState('')
   const [createTracker, setCreateTracker] = useState(false)
   const [createGoal, setCreateGoal] = useState(false)
-  const [checkInDate, setCheckInDate] = useState(localDate())
+  const [checkInDate, setCheckInDate] = useState(INITIAL_CLOCK.today)
+  const previousClockDate = useRef(INITIAL_CLOCK.today)
+  const previousClockYear = useRef(INITIAL_CLOCK.year)
 
   useEffect(() => localStorage.setItem('dayfolio-data', JSON.stringify(data)), [data])
+  useEffect(() => {
+    const refreshClock = () => setClock(getCurrentClockSnapshot())
+    const refreshWhenVisible = () => {
+      if (document.visibilityState === 'visible') refreshClock()
+    }
+    const interval = window.setInterval(refreshClock, 60_000)
+    document.addEventListener('visibilitychange', refreshWhenVisible)
+    return () => {
+      window.clearInterval(interval)
+      document.removeEventListener('visibilitychange', refreshWhenVisible)
+    }
+  }, [])
+  useEffect(() => {
+    const previousDate = previousClockDate.current
+    previousClockDate.current = clock.today
+    if (previousDate !== clock.today) {
+      setCheckInDate(selectedDate => selectedDate === previousDate ? clock.today : selectedDate)
+    }
+  }, [clock.today])
+  useEffect(() => {
+    const previousYear = previousClockYear.current
+    previousClockYear.current = clock.year
+    if (previousYear !== clock.year) {
+      setYear(selectedYear => selectedYear === previousYear ? clock.year : selectedYear)
+    }
+  }, [clock.year])
   useEffect(() => {
     document.documentElement.dataset.theme = data.preferences.theme
     document.documentElement.style.setProperty('--accent', data.preferences.accent)
@@ -81,20 +112,8 @@ function App() {
   }, [data.preferences])
   useEffect(() => { if (!toast) return; const t=setTimeout(()=>setToast(''),2400); return()=>clearTimeout(t) }, [toast])
 
-  const today = localDate()
-  const greet = new Date().getHours() < 12 ? 'Good morning' : new Date().getHours() < 18 ? 'Good afternoon' : 'Good evening'
-  const dayOfYear = Math.floor((new Date().setHours(0,0,0,0) - new Date(new Date().getFullYear(),0,0).setHours(0,0,0,0))/86400000)
+  const { today, greeting: greet, dayOfYear, todayLabel } = clock
   const todayMood = data.moods[today]?.mood
-
-  const award = (key: string, amount: number) => {
-    const awardedKey = key + '-awarded'
-    if (data.tasks[awardedKey]) return
-    setData(d => {
-      if (d.tasks[awardedKey]) return d
-      return { ...d, points:d.points+amount, tasks:{...d.tasks,[key]:true,[awardedKey]:true} }
-    })
-    setToast(`+${amount} Bloom Points`)
-  }
 
   const saveMood = () => {
     const key = checkInDate + '-checkin'
@@ -112,16 +131,19 @@ function App() {
   }
 
   const toggleTask = (id: string) => {
-    const key=today+'-'+id
-    if (!data.tasks[key]) award(key,5)
-    else setData(d=>({...d,tasks:{...d.tasks,[key]:false}}))
+    const key = `${today}-${id}`
+    const transition = toggleTaskCompletion(data.tasks, data.points, key)
+    setData(current => {
+      const latest = toggleTaskCompletion(current.tasks, current.points, key)
+      return { ...current, tasks: latest.tasks, points: latest.points }
+    })
+    if (transition.awardedPoints) setToast('+5 Bloom Points')
   }
 
   const taskKeys=['water','move','study','journal']
   const completedCount=taskKeys.filter(id=>data.tasks[today+'-'+id]).length
   const completion=Math.round(completedCount/taskKeys.length*100)
-  const calculateStreak=()=>{let streak=0;const d=new Date();for(let i=0;i<365;i++){const key=localDate(d);const active=Object.entries(data.tasks).some(([task,done])=>done&&task.startsWith(key+'-')&&!task.endsWith('-awarded'));if(!active)break;streak++;d.setDate(d.getDate()-1)}return streak}
-  const streak=calculateStreak()
+  const streak = calculateStreak(data.tasks, today)
 
   const resetData=()=>{ setData(demoData()); setToast('Demo data restored') }
 
@@ -142,8 +164,8 @@ function App() {
       </header>
 
       <div className="page">
-        {view==='Overview' && <Overview data={data} streak={streak} greet={greet} dayOfYear={dayOfYear} completion={completion} completedCount={completedCount} today={today} todayMood={todayMood} taskKeys={taskKeys} toggleTask={toggleTask} setView={setView}/>}
-        {view==='Year in Pixels' && <YearPixels year={year} setYear={setYear} moods={data.moods} moodColors={data.preferences.moodColors} setCheckIn={(date:string)=>{setCheckInDate(date);setSelectedMood(data.moods[date]?.mood || 'Happy');setCheckIn(true)}}/>} 
+        {view==='Overview' && <Overview data={data} streak={streak} greet={greet} todayLabel={todayLabel} dayOfYear={dayOfYear} completion={completion} completedCount={completedCount} today={today} todayMood={todayMood} taskKeys={taskKeys} toggleTask={toggleTask} setView={setView}/>}
+        {view==='Year in Pixels' && <YearPixels year={year} today={today} setYear={setYear} moods={data.moods} moodColors={data.preferences.moodColors} setCheckIn={(date:string)=>{setCheckInDate(date);setSelectedMood(data.moods[date]?.mood || 'Happy');setCheckIn(true)}}/>}
         {view==='My Trackers' && <Trackers data={data} setData={setData} today={today} openCreate={()=>setCreateTracker(true)}/>} 
         {view==='Goals & Challenges' && <Goals data={data} setData={setData} today={today} openCreate={()=>setCreateGoal(true)}/>} 
         {view==='Daily Journal' && <Journal data={data} setData={setData} today={today}/>} 
@@ -163,11 +185,11 @@ function App() {
   </div>
 }
 
-function Overview({data,greet,dayOfYear,completion,completedCount,today,todayMood,taskKeys,toggleTask,setView,streak}: any){
+function Overview({data,greet,todayLabel,dayOfYear,completion,completedCount,today,todayMood,taskKeys,toggleTask,setView,streak}: any){
  const chart=[{d:'Mon',v:68},{d:'Tue',v:78},{d:'Wed',v:55},{d:'Thu',v:82},{d:'Fri',v:74},{d:'Sat',v:88},{d:'Sun',v:68}]
  const taskMeta:any={water:['Drink water','8 glasses',Droplets],move:['Move your body','25 of 30 min',Footprints],study:['Study session','No entry yet',BookOpen],journal:['Write a journal','Private reflection',Heart]}
  return <>
-  <div className="welcome-row"><div><p className="eyebrow">{new Date().toLocaleDateString('en-US',{weekday:'long',month:'long',day:'numeric'})} · DAY {dayOfYear}</p><h1>{greet}, {data.preferences.name} <span>☀️</span></h1><p>Here's a gentle look at your day.</p></div><div className="streak"><Flame size={20}/><div><strong>{streak} day streak</strong><small>Keep your rhythm</small></div></div></div>
+  <div className="welcome-row"><div><p className="eyebrow">{todayLabel} · DAY {dayOfYear}</p><h1>{greet}, {data.preferences.name} <span>☀️</span></h1><p>Here's a gentle look at your day.</p></div><div className="streak"><Flame size={20}/><div><strong>{streak} day streak</strong><small>Keep your rhythm</small></div></div></div>
   <div className="metric-grid"><Metric label="Daily completion" value={`${completion}%`} detail={`${completedCount} of ${taskKeys.length} activities`} icon={Check} color="sage"/><Metric label="Bloom points" value={data.points} detail="A little growth counts" icon={Sparkles} color="lavender"/><Metric label="Today's mood" value={todayMood || 'Not checked'} detail="Make a moment for yourself" icon={Sun} color="peach"/></div>
   <div className="dashboard-grid"><section className="card today-card"><div className="card-heading"><div><p className="eyebrow">TODAY</p><h2>Your gentle plan</h2></div><button onClick={()=>setView('My Trackers')}>View all <ChevronRight size={15}/></button></div><div className="task-list">{taskKeys.map((id:string)=>{const [title,detail,Icon]=taskMeta[id];const done=data.tasks[today+'-'+id];return <button key={id} className={`task ${done?'done':''}`} onClick={()=>toggleTask(id)}><span className="task-check">{done?<Check size={16}/>:null}</span><div className="task-icon"><Icon size={17}/></div><div className="task-copy"><strong>{title}</strong><small>{detail}</small></div><MoreHorizontal size={17}/></button>})}</div></section>
   <section className="card week-card"><div className="card-heading"><div><p className="eyebrow">ACTIVITY</p><h2>This week</h2></div><span className="trend">↗ 12%</span></div><div className="chart-wrap"><ResponsiveContainer width="100%" height="100%"><AreaChart data={chart}><defs><linearGradient id="activity" x1="0" y1="0" x2="0" y2="1"><stop offset="5%" stopColor="#829B83" stopOpacity={.28}/><stop offset="95%" stopColor="#829B83" stopOpacity={0}/></linearGradient></defs><CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#eeeae2"/><XAxis dataKey="d" axisLine={false} tickLine={false} tick={{fill:'#9a9a90',fontSize:12}}/><YAxis hide/><Tooltip/><Area type="monotone" dataKey="v" stroke="#829B83" strokeWidth={3} fill="url(#activity)"/></AreaChart></ResponsiveContainer></div></section>
@@ -178,9 +200,9 @@ function Overview({data,greet,dayOfYear,completion,completedCount,today,todayMoo
 
 function Metric({label,value,detail,icon:Icon,color}:any){return <div className="metric-card"><div className={`metric-icon ${color}`}><Icon size={20}/></div><div><span>{label}</span><strong>{value}</strong><small>{detail}</small></div></div>}
 
-function YearPixels({year,setYear,moods,moodColors,setCheckIn}:any){
+function YearPixels({year,today,setYear,moods,moodColors,setCheckIn}:any){
  const months=['January','February','March','April','May','June','July','August','September','October','November','December']
- return <><div className="section-heading"><div><p className="eyebrow">YOUR YEAR</p><h1>Year in Pixels</h1><p>Every day is a small part of the whole.</p></div><div className="year-switch"><button onClick={()=>setYear(year-1)}><ChevronLeft size={18}/></button><strong>{year}</strong><button onClick={()=>setYear(year+1)}><ChevronRight size={18}/></button></div></div><div className="pixels-layout"><div className="pixels-card card">{months.map((month,m)=>{const count=new Date(year,m+1,0).getDate();return <div className="month-grid" key={month}><h3>{month.slice(0,3)}</h3><div className="month-squares">{Array.from({length:count},(_,i)=>{const key=`${year}-${String(m+1).padStart(2,'0')}-${String(i+1).padStart(2,'0')}`;const mood=moods[key]?.mood;return <button key={key} title={`${month} ${i+1}: ${mood||'Unrecorded'}`} className="pixel" style={{background:mood?moodColors[mood]:i+1>new Date().getDate()&&m===new Date().getMonth()&&year===new Date().getFullYear()?'#F1F0EA':'#ECEBE5'}} onClick={()=>setCheckIn(key)}><span>{i+1}</span></button>})}</div></div>})}</div><aside className="pixels-side"><div className="card legend-card"><h3>Mood palette</h3>{Object.entries(moodColors).map(([m,c])=><div className="legend-row" key={m}><span style={{background:c as string}}/><strong>{m}</strong><small>{Object.values(moods).filter((x:any)=>x.mood===m).length} days</small></div>)}</div><div className="card insight-card"><Sparkles size={18}/><div><strong>December looks brighter</strong><p>You recorded happier moods 18% more often this month.</p></div></div></aside></div></>
+ return <><div className="section-heading"><div><p className="eyebrow">YOUR YEAR</p><h1>Year in Pixels</h1><p>Every day is a small part of the whole.</p></div><div className="year-switch"><button onClick={()=>setYear(year-1)}><ChevronLeft size={18}/></button><strong>{year}</strong><button onClick={()=>setYear(year+1)}><ChevronRight size={18}/></button></div></div><div className="pixels-layout"><div className="pixels-card card">{months.map((month,m)=>{const count=daysInMonth(year,m);return <div className="month-grid" key={month}><h3>{month.slice(0,3)}</h3><div className="month-squares">{Array.from({length:count},(_,i)=>{const key=`${year}-${String(m+1).padStart(2,'0')}-${String(i+1).padStart(2,'0')}`;const mood=moods[key]?.mood;return <button key={key} title={`${month} ${i+1}: ${mood||'Unrecorded'}`} className="pixel" style={{background:mood?moodColors[mood]:isFutureDateInCurrentMonth(key,today)?'#F1F0EA':'#ECEBE5'}} onClick={()=>setCheckIn(key)}><span>{i+1}</span></button>})}</div></div>})}</div><aside className="pixels-side"><div className="card legend-card"><h3>Mood palette</h3>{Object.entries(moodColors).map(([m,c])=><div className="legend-row" key={m}><span style={{background:c as string}}/><strong>{m}</strong><small>{Object.values(moods).filter((x:any)=>x.mood===m).length} days</small></div>)}</div><div className="card insight-card"><Sparkles size={18}/><div><strong>December looks brighter</strong><p>You recorded happier moods 18% more often this month.</p></div></div></aside></div></>
 }
 
 function Trackers({data,setData,today,openCreate}:any){
@@ -196,7 +218,7 @@ function Goals({data,setData,today,openCreate}:any){
  const toggle=(goalId:string,date=today)=>setData((d:AppData)=>{const goal=d.goals.find(g=>g.id===goalId);if(!goal)return d;const completed=!goal.completed[date];const pointsKey=`goal-${goalId}-${date}-awarded`;const already=d.tasks[pointsKey];return {...d,goals:d.goals.map(g=>g.id===goalId?{...g,completed:{...g.completed,[date]:completed}}:g),tasks:{...d.tasks,[pointsKey]:completed||already},points:completed&&!already?d.points+5:d.points}})
  const remove=(id:string)=>setData((d:AppData)=>({...d,goals:d.goals.filter(g=>g.id!==id)}))
  const completedCount=(g:Goal)=>Object.values(g.completed).filter(Boolean).length
- return <><div className="section-heading"><div><p className="eyebrow">GROW WITH INTENTION</p><h1>Goals & Challenges</h1><p>Small promises, kept with kindness.</p></div><button className="primary-button" onClick={openCreate}><Plus size={17}/> New goal</button></div><div className="goal-grid">{data.goals.map((g:Goal)=>{const count=completedCount(g);const pct=Math.min(100,Math.round(count/g.target*100));return <div className="goal-card card" key={g.id}><div className="goal-card-top"><div className="goal-badge"><Target size={20}/></div><div className="card-actions"><button onClick={()=>setEditing(g)} aria-label={`Edit ${g.title}`}><SlidersHorizontal size={15}/></button><button onClick={()=>remove(g.id)} aria-label="Delete goal"><Trash2 size={15}/></button></div></div><p className="eyebrow">{g.category}</p><h2>{g.title}</h2><div className="goal-stat"><strong>{count}</strong><span>of {g.target} completed days</span></div><div className="progress"><span style={{width:`${pct}%`}}/></div><div className="challenge-dates">{Array.from({length:Math.min(g.target,14)},(_,i)=>{const d=new Date();d.setDate(d.getDate()-i);const key=localDate(d);return <button key={key} title={key} className={g.completed[key]?'goal-day done':'goal-day'} onClick={()=>toggle(g.id,key)}>{g.completed[key]?<Check size={12}/>:d.getDate()}</button>})}</div><div className="goal-footer"><span>{pct}% complete</span><button className={g.completed[today]?'goal-done':'goal-open'} onClick={()=>toggle(g.id,today)}>{g.completed[today]?<><Check size={16}/> Complete</>:<><Plus size={16}/> Mark done</>}</button></div></div>})}</div>{editing&&<CreateGoalModal close={()=>setEditing(null)} initial={editing} add={(updated:Goal)=>{setData((d:AppData)=>({...d,goals:d.goals.map(g=>g.id===updated.id?updated:g)}));setEditing(null)}}/>}</>
+ return <><div className="section-heading"><div><p className="eyebrow">GROW WITH INTENTION</p><h1>Goals & Challenges</h1><p>Small promises, kept with kindness.</p></div><button className="primary-button" onClick={openCreate}><Plus size={17}/> New goal</button></div><div className="goal-grid">{data.goals.map((g:Goal)=>{const count=completedCount(g);const pct=Math.min(100,Math.round(count/g.target*100));const goalDates=recentLocalDates(today,Math.min(g.target,14));return <div className="goal-card card" key={g.id}><div className="goal-card-top"><div className="goal-badge"><Target size={20}/></div><div className="card-actions"><button onClick={()=>setEditing(g)} aria-label={`Edit ${g.title}`}><SlidersHorizontal size={15}/></button><button onClick={()=>remove(g.id)} aria-label="Delete goal"><Trash2 size={15}/></button></div></div><p className="eyebrow">{g.category}</p><h2>{g.title}</h2><div className="goal-stat"><strong>{count}</strong><span>of {g.target} completed days</span></div><div className="progress"><span style={{width:`${pct}%`}}/></div><div className="challenge-dates">{goalDates.map((key:string)=> <button key={key} title={key} className={g.completed[key]?'goal-day done':'goal-day'} onClick={()=>toggle(g.id,key)}>{g.completed[key]?<Check size={12}/>:Number(key.slice(-2))}</button>)}</div><div className="goal-footer"><span>{pct}% complete</span><button className={g.completed[today]?'goal-done':'goal-open'} onClick={()=>toggle(g.id,today)}>{g.completed[today]?<><Check size={16}/> Complete</>:<><Plus size={16}/> Mark done</>}</button></div></div>})}</div>{editing&&<CreateGoalModal close={()=>setEditing(null)} initial={editing} add={(updated:Goal)=>{setData((d:AppData)=>({...d,goals:d.goals.map(g=>g.id===updated.id?updated:g)}));setEditing(null)}}/>}</>
 }
 
 function Journal({data,setData,today}:any){
@@ -207,7 +229,7 @@ function Journal({data,setData,today}:any){
  const save=()=>setData((d:AppData)=>{const key=selectedDate+'-journal-awarded';const already=d.tasks[key];return {...d,tasks:{...d.tasks,[selectedDate+'-journal']:true,[key]:true},points:already?d.points:d.points+5}})
  const remove=()=>setData((d:AppData)=>{const journals:{[key:string]:JournalEntry}={...d.journals};delete journals[selectedDate];return {...d,journals}})
  const dates=Object.keys(data.journals).filter(k=>k!==today).filter(k=>JSON.stringify(data.journals[k]).toLowerCase().includes(query.toLowerCase())).reverse()
- return <><div className="section-heading"><div><p className="eyebrow">PRIVATE & PERSONAL</p><h1>Daily Journal</h1><p>{new Date(selectedDate+'T12:00:00').toLocaleDateString('en-US',{weekday:'long',month:'long',day:'numeric'})}</p></div><div className="journal-actions"><button className="secondary-button" onClick={remove}><Trash2 size={15}/> Delete</button><button className="primary-button" onClick={save}><Check size={17}/> Save entry</button></div></div><div className="journal-layout"><section className="card journal-editor"><div className="journal-label"><Lock size={14}/> Private entry</div><textarea aria-label="Journal text" value={entry?.text||''} onChange={e=>update('text',e.target.value)} placeholder="Write freely... What is on your mind today?"/><div className="guided"><label><span>I'm grateful for</span><input aria-label="Gratitude" value={entry?.gratitude||''} onChange={e=>update('gratitude',e.target.value)} placeholder="Three small things..."/></label><label><span>Today's highlight</span><input aria-label="Highlight" value={entry?.highlight||''} onChange={e=>update('highlight',e.target.value)} placeholder="A moment worth remembering..."/></label></div></section><aside className="journal-aside"><div className="card prompt-card"><Sparkles size={18}/><p className="eyebrow">A GENTLE PROMPT</p><h3>What made you feel most yourself today?</h3><button onClick={()=>update('text',(entry?.text?'':'')+'What made me feel most myself today was ')}>Use prompt</button></div><div className="card past-card"><div className="past-heading"><h3>Past reflections</h3><Search size={14}/></div><input className="journal-search" aria-label="Search journal" value={query} onChange={e=>setQuery(e.target.value)} placeholder="Search entries"/> {dates.map(k=><button key={k} onClick={()=>setSelectedDate(k)}><CalendarDays size={15}/><span>{k}<small>{data.journals[k]?.text?.slice(0,28)||'A quiet entry'}...</small></span></button>)}</div></aside></div></>
+ return <><div className="section-heading"><div><p className="eyebrow">PRIVATE & PERSONAL</p><h1>Daily Journal</h1><p>{formatLocalDate(selectedDate)}</p></div><div className="journal-actions"><button className="secondary-button" onClick={remove}><Trash2 size={15}/> Delete</button><button className="primary-button" onClick={save}><Check size={17}/> Save entry</button></div></div><div className="journal-layout"><section className="card journal-editor"><div className="journal-label"><Lock size={14}/> Private entry</div><textarea aria-label="Journal text" value={entry?.text||''} onChange={e=>update('text',e.target.value)} placeholder="Write freely... What is on your mind today?"/><div className="guided"><label><span>I'm grateful for</span><input aria-label="Gratitude" value={entry?.gratitude||''} onChange={e=>update('gratitude',e.target.value)} placeholder="Three small things..."/></label><label><span>Today's highlight</span><input aria-label="Highlight" value={entry?.highlight||''} onChange={e=>update('highlight',e.target.value)} placeholder="A moment worth remembering..."/></label></div></section><aside className="journal-aside"><div className="card prompt-card"><Sparkles size={18}/><p className="eyebrow">A GENTLE PROMPT</p><h3>What made you feel most yourself today?</h3><button onClick={()=>update('text',(entry?.text?'':'')+'What made me feel most myself today was ')}>Use prompt</button></div><div className="card past-card"><div className="past-heading"><h3>Past reflections</h3><Search size={14}/></div><input className="journal-search" aria-label="Search journal" value={query} onChange={e=>setQuery(e.target.value)} placeholder="Search entries"/> {dates.map(k=><button key={k} onClick={()=>setSelectedDate(k)}><CalendarDays size={15}/><span>{k}<small>{data.journals[k]?.text?.slice(0,28)||'A quiet entry'}...</small></span></button>)}</div></aside></div></>
 }
 
 function Achievements({data}:any){const items=[['First Step','Your first completed activity','🌱',data.points>0],['Growing','7-day streak','🌿',true],['Consistent','30-day streak','🌳',false],['Flourishing','60-day streak','🌸',false],['Unstoppable','100-day streak','🔥',false],['Goal Getter','Complete your first goal','🎯',false]];return <><div className="section-heading"><div><p className="eyebrow">YOUR LITTLE WINS</p><h1>Achievements</h1><p>Growth deserves to be celebrated.</p></div><div className="points-big"><Sparkles size={18}/><strong>{data.points}</strong><span>Bloom Points</span></div></div><div className="badge-grid">{items.map(([name,desc,icon,earned]:any)=><motion.div whileHover={{y:-4}} className={`badge-card card ${earned?'earned':'locked'}`} key={name}><div className="badge-emoji">{icon}</div><h3>{name}</h3><p>{desc}</p>{earned?<span className="earned-label"><Check size={13}/> Earned</span>:<span className="locked-label"><Lock size={13}/> Keep growing</span>}</motion.div>)}</div></>
