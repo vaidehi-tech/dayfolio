@@ -1,0 +1,466 @@
+.food-layout {
+  grid-template-columns: minmax(0, 1fr) minmax(260px, .9fr);
+  align-items: start;
+}
+
+.food-quick-card {
+  padding: 20px;
+}
+
+.food-category-chips,
+.food-choice-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.food-category-chips {
+  margin-top: 17px;
+}
+
+.food-category-chips button,
+.food-choice-chips button {
+  min-height: 34px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 6px 11px;
+  background: var(--secondary-background);
+  color: var(--text-primary);
+  font-size: 10px;
+  transition: background .15s ease, border-color .15s ease, transform .15s ease;
+}
+
+.food-category-chips button.selected,
+.food-choice-chips button.selected {
+  border-color: var(--accent-primary);
+  background: color-mix(in srgb, var(--accent-primary) 16%, var(--card-background));
+  color: var(--heading);
+  font-weight: 700;
+}
+
+.food-category-chips button:hover,
+.food-choice-chips button:hover {
+  transform: translateY(-1px);
+}
+
+.food-choice-label {
+  margin: 18px 0 8px;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.food-choice-chips button {
+  background: var(--card-background);
+}
+
+.food-custom-name {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 18px;
+  color: var(--text-secondary);
+  font-size: 10px;
+}
+
+.food-custom-name input {
+  width: min(230px, 60%);
+  height: 36px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0 10px;
+  background: var(--input-background);
+  color: var(--input-text);
+  font-size: 11px;
+}
+
+.food-save-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 9px;
+  min-height: 43px;
+  margin-top: 14px;
+}
+
+.food-selected-preview {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.food-selected-preview small {
+  color: var(--text-secondary);
+  font-size: 9px;
+  font-weight: 400;
+}
+
+.food-entry-count {
+  min-width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  border-radius: 9px;
+  background: var(--secondary-background);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.food-history {
+  margin-top: 14px;
+  border-top: 1px solid var(--border);
+  padding-top: 11px;
+}
+
+.food-history summary {
+  cursor: pointer;
+  color: var(--success);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.food-history summary span {
+  float: right;
+  color: var(--text-secondary);
+  font-weight: 400;
+}
+
+.food-history-day {
+  margin-top: 13px;
+}
+
+.food-history-day h3 {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 10px;
+}
+
+.cycle-layout {
+  grid-template-columns: minmax(280px, 360px) minmax(0, 1fr);
+  align-items: start;
+  gap: 16px;
+}
+
+.cycle-calendar-column {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+}
+
+.cycle-prediction-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 16px;
+  border-color: color-mix(in srgb, #d79aa3 35%, var(--border));
+  background: color-mix(in srgb, #f8edef 40%, var(--card-background));
+}
+
+.cycle-prediction-card h2 {
+  margin: 0;
+  font-family: 'Lora', serif;
+  font-size: 17px;
+}
+
+.cycle-prediction-date {
+  color: var(--heading);
+  font-size: 14px;
+}
+
+.cycle-days-remaining {
+  color: #88565d;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.cycle-prediction-card>small,
+.cycle-prediction-card>p {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 10px;
+  line-height: 1.5;
+}
+
+.cycle-current-day {
+  border-radius: 999px;
+  padding: 5px 8px;
+  background: var(--card-background);
+  color: var(--text-secondary);
+  font-size: 9px;
+}
+
+.cycle-prediction-card .cycle-estimate-note {
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  font-size: 9px;
+}
+
+.cycle-calendar-card {
+  width: 100%;
+  padding: 13px;
+}
+
+.cycle-month-header {
+  margin-bottom: 9px;
+}
+
+.cycle-month-header h2 {
+  font-size: 14px;
+}
+
+.cycle-month-header button {
+  width: 30px;
+  height: 30px;
+}
+
+.cycle-calendar {
+  gap: 3px;
+}
+
+.cycle-weekday {
+  padding: 3px 0;
+  font-size: 9px;
+}
+
+.cycle-day,
+.cycle-day-placeholder {
+  width: 100%;
+  min-height: 36px;
+  aspect-ratio: 1;
+}
+
+.cycle-day {
+  border: 1px solid transparent;
+  font-size: 10px;
+}
+
+.cycle-day.period-day {
+  background: #f7e9eb;
+  color: #784b52;
+}
+
+.cycle-day.period-start {
+  box-shadow: inset 0 0 0 1.5px #c7848e;
+}
+
+.cycle-day.estimated-period {
+  outline: 1.5px dashed #aa7f9e;
+  outline-offset: -2px;
+}
+
+.cycle-day.cycle-today {
+  border-color: var(--accent-primary);
+  font-weight: 800;
+  text-decoration: none;
+}
+
+.cycle-legend {
+  gap: 9px;
+  margin-top: 10px;
+  font-size: 9px;
+}
+
+.today-legend-mark {
+  width: 12px;
+  height: 12px;
+  border: 1px solid var(--accent-primary);
+  border-radius: 50%;
+}
+
+.period-form-card {
+  padding: 18px;
+}
+
+.period-form-card h2 {
+  margin-bottom: 10px;
+  font-size: 18px;
+}
+
+.symptom-picker {
+  margin-top: 15px;
+}
+
+.symptom-picker-heading {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  margin-bottom: 8px;
+  font-size: 11px;
+}
+
+.symptom-picker>.symptom-chip-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.symptom-chip-grid button {
+  min-height: 39px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 6px 7px;
+  background: var(--card-background);
+  color: var(--text-secondary);
+  font-size: 9px;
+  text-align: left;
+  line-height: 1.25;
+}
+
+.symptom-chip-grid button.selected {
+  border-color: #c7848e;
+  background: #f8edef;
+  color: #784b52;
+  font-weight: 700;
+}
+
+.symptom-selection-mark {
+  width: 15px;
+  height: 15px;
+  flex: 0 0 15px;
+  display: grid;
+  place-items: center;
+  border: 1px solid #d5c9ca;
+  border-radius: 5px;
+}
+
+.symptom-chip-grid button.selected .symptom-selection-mark {
+  border-color: #b87580;
+  background: #b87580;
+  color: white;
+}
+
+.period-history-card {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 9px;
+}
+
+.period-history-card>.card-heading,
+.period-history-card>.empty-state {
+  grid-column: 1 / -1;
+}
+
+.period-history-entry {
+  min-height: 78px;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 11px;
+  background: var(--card-background);
+}
+
+.period-history-entry>div:first-child {
+  min-width: 0;
+}
+
+.period-history-entry strong {
+  line-height: 1.45;
+}
+
+.period-history-entry small,
+.period-cycle-length {
+  color: var(--text-secondary);
+  font-size: 9px;
+  line-height: 1.45;
+}
+
+.period-cycle-length {
+  color: #88565d;
+}
+
+@media(max-width: 980px) {
+  .food-layout {
+    grid-template-columns: 1fr;
+  }
+
+  .cycle-layout {
+    grid-template-columns: 1fr;
+  }
+
+  .cycle-calendar-column {
+    max-width: 380px;
+  }
+
+  .cycle-side {
+    max-width: 620px;
+  }
+}
+
+@media(max-width: 760px) {
+  .food-quick-card {
+    padding: 16px;
+  }
+
+  .food-category-chips button {
+    flex: 1 1 calc(50% - 7px);
+    padding-inline: 8px;
+  }
+
+  .food-choice-chips button {
+    min-height: 36px;
+  }
+
+  .food-custom-name {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .food-custom-name input {
+    width: 100%;
+  }
+
+  .food-save-row {
+    justify-content: flex-start;
+  }
+
+  .food-summary .wellness-stat {
+    min-width: 0;
+  }
+
+  .cycle-layout {
+    gap: 12px;
+  }
+
+  .cycle-calendar-column {
+    max-width: 100%;
+  }
+
+  .cycle-calendar-card {
+    max-width: 380px;
+    padding: 12px;
+  }
+
+  .cycle-day,
+  .cycle-day-placeholder {
+    min-height: 36px;
+  }
+
+  .cycle-legend {
+    gap: 8px;
+  }
+
+  .symptom-picker>.symptom-chip-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .period-history-card {
+    grid-template-columns: 1fr;
+  }
+
+  .period-history-card>.card-heading,
+  .period-history-card>.empty-state {
+    grid-column: auto;
+  }
+}

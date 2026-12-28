@@ -6,14 +6,31 @@ import {
   LayoutDashboard, Grid3X3, SlidersHorizontal, Target, BookOpen, Trophy,
   TrendingUp, Settings as SettingsIcon, Plus, Check, ChevronLeft, ChevronRight, X,
   Flame, Sparkles, Sun, Droplets, Moon, Footprints, Heart, Search,
-  CalendarDays, MoreHorizontal, Trash2, RotateCcw, Lock, LogOut
+  CalendarDays, MoreHorizontal, Trash2, RotateCcw, Lock, LogOut, Utensils
 } from 'lucide-react'
 import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis, PieChart, Pie, Cell, RadarChart, PolarGrid, PolarAngleAxis, Radar } from 'recharts'
 import './dayfolio.css'
+import './wellness.css'
 import AuthScreen from './AuthScreen'
 import { supabase } from './services/supabase'
 import { daysInMonth, formatLocalDate, getCurrentClockSnapshot, isFutureDateInCurrentMonth, localDate, recentLocalDates } from './utils/dateHelpers'
 import { calculateStreak, toggleTaskCompletion } from './utils/calculations'
+import {
+  FoodSection,
+  PeriodTrackerSection,
+  WellnessSection,
+  WellnessSnapshot,
+  WorkoutSection,
+} from './WellnessSections'
+import {
+  foodCategories,
+  mealTypes,
+  workoutCategories,
+  type FoodEntry,
+  type Gender,
+  type PeriodEntry,
+  type WorkoutEntry,
+} from './types/wellness'
 import {
   archiveUserRecoverySources,
   archiveLegacyState,
@@ -27,14 +44,33 @@ import {
   type LegacyStateSources,
 } from './services/clientDatabase'
 
-type View = 'Overview' | 'Year in Pixels' | 'My Trackers' | 'Goals & Challenges' | 'Daily Journal' | 'My Achievements' | 'Growth Insights' | 'Settings'
+type View = 'Overview' | 'Wellness' | 'Workout' | 'Food' | 'Period Tracker' | 'Year in Pixels' | 'My Trackers' | 'Goals & Challenges' | 'Daily Journal' | 'My Achievements' | 'Growth Insights' | 'Settings'
 type Tracker = { id: string; name: string; category: string; color: string; icon: string; target: number; entries: Record<string, number> }
 type Goal = { id: string; title: string; category: string; target: number; end: string; completed: Record<string, boolean>; points: number }
 type MoodEntry = { mood: string; note: string }
 type JournalEntry = { id: string; text: string; gratitude: string; highlight: string; createdAt: string; updatedAt: string }
-type Preferences = { name: string; theme: 'Ivory' | 'Lavender' | 'Midnight'; accent: string; moodColors: Record<string, string> }
+type Preferences = {
+  name: string
+  theme: 'Ivory' | 'Lavender' | 'Midnight'
+  accent: string
+  moodColors: Record<string, string>
+  gender: Gender
+  cycleTrackingEnabled: boolean
+}
 type AchievementUnlock = { earnedAt: string }
-type AppData = { trackers: Tracker[]; goals: Goal[]; moods: Record<string, MoodEntry>; journals: Record<string, JournalEntry>; points: number; tasks: Record<string, boolean>; achievements: Record<string, AchievementUnlock>; preferences: Preferences }
+type AppData = {
+  trackers: Tracker[]
+  goals: Goal[]
+  moods: Record<string, MoodEntry>
+  journals: Record<string, JournalEntry>
+  points: number
+  tasks: Record<string, boolean>
+  achievements: Record<string, AchievementUnlock>
+  preferences: Preferences
+  workouts: Record<string, WorkoutEntry>
+  foodEntries: FoodEntry[]
+  periodEntries: PeriodEntry[]
+}
 type PendingSourceChoice = {
   sources: LegacyStateSources
   labels: { indexedDb: string; localStorage: string }
@@ -182,7 +218,8 @@ async function replaceCloudStateIfUnchanged(
 }
 
 const nav = [
-  [LayoutDashboard, 'Overview'], [Grid3X3, 'Year in Pixels'], [SlidersHorizontal, 'My Trackers'],
+  [LayoutDashboard, 'Overview'], [Heart, 'Wellness'], [Footprints, 'Workout'], [Utensils, 'Food'],
+  [CalendarDays, 'Period Tracker'], [Grid3X3, 'Year in Pixels'], [SlidersHorizontal, 'My Trackers'],
   [Target, 'Goals & Challenges'], [BookOpen, 'Daily Journal'], [Trophy, 'My Achievements'],
   [TrendingUp, 'Growth Insights'], [SettingsIcon, 'Settings']
 ] as const
@@ -204,7 +241,14 @@ function demoData(): AppData {
   return {
     points: 245,
     achievements: {},
-    preferences: { name: 'Parth', theme: 'Ivory', accent: '#829B83', moodColors: { ...moodColors } },
+    preferences: {
+      name: 'Parth',
+      theme: 'Ivory',
+      accent: '#829B83',
+      moodColors: { ...moodColors },
+      gender: 'Prefer not to say',
+      cycleTrackingEnabled: false,
+    },
     moods,
     tasks,
     journals: { [todayKey]: { id: `journal-${todayKey}`, text: 'Today felt calm and productive. I made space for the things that matter.', gratitude: 'A slow morning, good coffee, and a clear plan.', highlight: 'Completed a focused study session.', createdAt: new Date(todayKey).toISOString(), updatedAt: new Date(todayKey).toISOString() } },
@@ -217,7 +261,10 @@ function demoData(): AppData {
     goals: [
       { id:'goal-1', title:'Move every day', category:'Health', target:30, end:'2026-01-28', points:100, completed:{} },
       { id:'goal-2', title:'Read 5 books', category:'Learning', target:5, end:'2026-03-28', points:150, completed:{} }
-    ]
+    ],
+    workouts: {},
+    foodEntries: [],
+    periodEntries: [],
   }
 }
 
@@ -230,12 +277,29 @@ function emptyAppData(): AppData {
     points: 0,
     tasks: {},
     achievements: {},
-    preferences: { name: 'You', theme: 'Ivory', accent: '#829B83', moodColors: { ...moodColors } },
+    preferences: {
+      name: 'You',
+      theme: 'Ivory',
+      accent: '#829B83',
+      moodColors: { ...moodColors },
+      gender: 'Prefer not to say',
+      cycleTrackingEnabled: false,
+    },
+    workouts: {},
+    foodEntries: [],
+    periodEntries: [],
   }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function isLocalDateString(value: unknown): value is string {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false
+  const [year, month, day] = value.split('-').map(Number)
+  const parsed = new Date(Date.UTC(year, month - 1, day))
+  return parsed.getUTCFullYear() === year && parsed.getUTCMonth() === month - 1 && parsed.getUTCDate() === day
 }
 
 function isTracker(value: unknown): value is Tracker {
@@ -265,9 +329,39 @@ function isGoal(value: unknown): value is Goal {
     && Number.isFinite(value.points)
 }
 
+function isWorkoutEntry(value: unknown): value is WorkoutEntry {
+  return isRecord(value)
+    && typeof value.didWorkout === 'boolean'
+    && (value.category === undefined || workoutCategories.some(category => category === value.category))
+    && (value.durationMinutes === undefined
+      || (typeof value.durationMinutes === 'number' && Number.isFinite(value.durationMinutes) && value.durationMinutes > 0))
+    && (value.note === undefined || typeof value.note === 'string')
+}
+
+function isFoodEntry(value: unknown): value is FoodEntry {
+  return isRecord(value)
+    && typeof value.id === 'string'
+    && isLocalDateString(value.date)
+    && typeof value.name === 'string'
+    && foodCategories.some(category => category === value.category)
+    && (value.mealType === undefined || mealTypes.some(mealType => mealType === value.mealType))
+    && (value.note === undefined || typeof value.note === 'string')
+    && (value.time === undefined || (typeof value.time === 'string' && !Number.isNaN(Date.parse(value.time))))
+}
+
+function isPeriodEntry(value: unknown): value is PeriodEntry {
+  return isRecord(value)
+    && typeof value.id === 'string'
+    && isLocalDateString(value.startDate)
+    && (value.endDate === null || isLocalDateString(value.endDate))
+    && Array.isArray(value.symptoms)
+    && value.symptoms.every(symptom => typeof symptom === 'string')
+    && typeof value.note === 'string'
+}
+
 function normalizeAppData(value: unknown): AppData {
   if (!isRecord(value)) throw new Error('Stored Dayfolio data is not a valid object.')
-  const knownFields = ['trackers', 'goals', 'moods', 'journals', 'points', 'tasks', 'achievements', 'preferences']
+  const knownFields = ['trackers', 'goals', 'moods', 'journals', 'points', 'tasks', 'achievements', 'preferences', 'workouts', 'foodEntries', 'periodEntries']
   if (!knownFields.some(field => field in value)) {
     throw new Error('Stored Dayfolio data does not match the current dashboard format.')
   }
@@ -279,6 +373,7 @@ function normalizeAppData(value: unknown): AppData {
   const journals = isRecord(value.journals) ? value.journals : {}
   const tasks = isRecord(value.tasks) ? value.tasks : {}
   const achievements = isRecord(value.achievements) ? value.achievements : {}
+  const workouts = isRecord(value.workouts) ? value.workouts : {}
 
   return {
     trackers: Array.isArray(value.trackers) ? value.trackers.filter(isTracker) : [],
@@ -305,6 +400,11 @@ function normalizeAppData(value: unknown): AppData {
       (entry): entry is [string, AchievementUnlock] =>
         isRecord(entry[1]) && typeof entry[1].earnedAt === 'string',
     )),
+    workouts: Object.fromEntries(Object.entries(workouts).filter(
+      (entry): entry is [string, WorkoutEntry] => isLocalDateString(entry[0]) && isWorkoutEntry(entry[1]),
+    )),
+    foodEntries: Array.isArray(value.foodEntries) ? value.foodEntries.filter(isFoodEntry) : [],
+    periodEntries: Array.isArray(value.periodEntries) ? value.periodEntries.filter(isPeriodEntry) : [],
     preferences: {
       ...defaults.preferences,
       ...(typeof preferences.name === 'string' ? { name: preferences.name } : {}),
@@ -312,6 +412,12 @@ function normalizeAppData(value: unknown): AppData {
         ? { theme: preferences.theme }
         : {}),
       ...(typeof preferences.accent === 'string' ? { accent: preferences.accent } : {}),
+      ...(preferences.gender === 'Female' || preferences.gender === 'Male' || preferences.gender === 'Prefer not to say' || preferences.gender === 'Other'
+        ? { gender: preferences.gender }
+        : {}),
+      ...(typeof preferences.cycleTrackingEnabled === 'boolean'
+        ? { cycleTrackingEnabled: preferences.cycleTrackingEnabled }
+        : {}),
       moodColors: {
         ...defaults.preferences.moodColors,
         ...Object.fromEntries(Object.entries(storedMoodColors).filter(
@@ -339,6 +445,8 @@ function hasConflictingRecords(first: AppData, second: AppData): boolean {
     first.preferences.name !== second.preferences.name
     || first.preferences.theme !== second.preferences.theme
     || first.preferences.accent !== second.preferences.accent
+    || first.preferences.gender !== second.preferences.gender
+    || first.preferences.cycleTrackingEnabled !== second.preferences.cycleTrackingEnabled
     || valuesConflict(first.preferences.moodColors, second.preferences.moodColors)
 
   return valuesConflict(recordsById(first.trackers), recordsById(second.trackers))
@@ -347,6 +455,9 @@ function hasConflictingRecords(first: AppData, second: AppData): boolean {
     || valuesConflict(first.journals, second.journals)
     || valuesConflict(first.tasks, second.tasks)
     || valuesConflict(first.achievements, second.achievements)
+    || valuesConflict(first.workouts, second.workouts)
+    || valuesConflict(recordsById(first.foodEntries), recordsById(second.foodEntries))
+    || valuesConflict(recordsById(first.periodEntries), recordsById(second.periodEntries))
     || first.points !== second.points
     || preferenceValuesConflict
 }
@@ -390,6 +501,9 @@ function mergeAppDataSources(
     journals: mergeRecords(preferred.journals, secondary.journals),
     tasks: mergeRecords(preferred.tasks, secondary.tasks),
     achievements: mergeRecords(preferred.achievements, secondary.achievements),
+    workouts: mergeRecords(preferred.workouts, secondary.workouts),
+    foodEntries: mergeById(preferred.foodEntries, secondary.foodEntries, (first, second) => ({ ...second, ...first })),
+    periodEntries: mergeById(preferred.periodEntries, secondary.periodEntries, (first, second) => ({ ...second, ...first })),
     points: preferred.points,
     preferences: {
       ...secondary.preferences,
@@ -937,14 +1051,14 @@ function Dashboard({ userId, onSignOut }: { userId: string; onSignOut: () => Pro
           if (!cancelled) setIsSaving(false)
         }
       })
-    }, 400)
+    }, shouldForceSave ? 0 : 400)
 
+    pendingSaveTimer.current = timeout
     return () => {
       cancelled = true
       window.clearTimeout(timeout)
       if (pendingSaveTimer.current === timeout) pendingSaveTimer.current = null
     }
-    pendingSaveTimer.current = timeout
   }, [cloudState, data, dataLoaded, saveAttempt, userId])
   useEffect(() => {
     setData(current => {
@@ -1290,8 +1404,51 @@ function Dashboard({ userId, onSignOut }: { userId: string; onSignOut: () => Pro
   const completedCount=taskKeys.filter(id=>data.tasks[today+'-'+id]).length
   const completion=Math.round(completedCount/taskKeys.length*100)
   const streak = calculateStreak(data.tasks, today)
+  const visibleNav = nav.filter(([, label]) => label !== 'Period Tracker' || data.preferences.cycleTrackingEnabled)
+  const mobileNavLabels = ['Overview', 'Wellness', 'Workout', 'Food', 'Period Tracker', 'Settings']
+  const mobileNav = visibleNav.filter(([, label]) => mobileNavLabels.includes(label))
 
   const resetData=()=>{ setData(demoData()); setToast('Demo data restored') }
+  const updatePreferences = (patch: Partial<Preferences>, persistImmediately = false) => {
+    setData(current => ({ ...current, preferences: { ...current.preferences, ...patch } }))
+    if (persistImmediately) {
+      forceSave.current = true
+      setSaveAttempt(attempt => attempt + 1)
+    }
+  }
+  const saveWorkout = (date: string, entry: WorkoutEntry) => {
+    setData(current => ({ ...current, workouts: { ...current.workouts, [date]: entry } }))
+  }
+  const deleteWorkout = (date: string) => {
+    setData(current => {
+      const workouts = { ...current.workouts }
+      delete workouts[date]
+      return { ...current, workouts }
+    })
+  }
+  const saveFoodEntry = (entry: FoodEntry) => {
+    setData(current => ({
+      ...current,
+      foodEntries: current.foodEntries.some(existing => existing.id === entry.id)
+        ? current.foodEntries.map(existing => existing.id === entry.id ? entry : existing)
+        : [...current.foodEntries, entry],
+    }))
+  }
+  const deleteFoodEntry = (id: string) => {
+    setData(current => ({ ...current, foodEntries: current.foodEntries.filter(entry => entry.id !== id) }))
+  }
+  const savePeriodEntry = (entry: PeriodEntry) => {
+    setData(current => ({
+      ...current,
+      periodEntries: current.periodEntries.some(existing => existing.id === entry.id)
+        ? current.periodEntries.map(existing => existing.id === entry.id ? entry : existing)
+        : [...current.periodEntries, entry],
+    }))
+  }
+  const deletePeriodEntry = (id: string) => {
+    setData(current => ({ ...current, periodEntries: current.periodEntries.filter(entry => entry.id !== id) }))
+  }
+
   const retrySave = () => {
     forceSave.current = true
     setSaveAttempt(attempt => attempt + 1)
@@ -1348,7 +1505,7 @@ function Dashboard({ userId, onSignOut }: { userId: string; onSignOut: () => Pro
   return <div className="app-shell">
     <aside className="sidebar">
       <div className="brand"><div className="brand-mark"><Sparkles size={18}/></div><span>DAYFOLIO</span></div>
-      <nav>{nav.map(([Icon,label]) => <button key={label} className={view===label?'active':''} onClick={()=>setView(label)}><Icon size={19}/><span>{label}</span></button>)}</nav>
+      <nav>{visibleNav.map(([Icon,label]) => <button key={label} className={view===label?'active':''} onClick={()=>setView(label)}><Icon size={19}/><span>{label}</span></button>)}</nav>
       <div className="sidebar-bottom">
         <button className="checkin-button" onClick={()=>{setCheckInDate(today);setCheckIn(true)}}><Plus size={18}/> Daily check-in</button>
         <div className="profile"><div className="avatar">{data.preferences.name.charAt(0).toUpperCase() || 'P'}</div><div><strong>{data.preferences.name}</strong><small>Blooming · {data.points} pts</small></div><MoreHorizontal size={18}/><button className="profile-sign-out" aria-label="Sign out" onClick={()=>void handleSignOut()}><LogOut size={16}/></button></div>
@@ -1398,17 +1555,21 @@ function Dashboard({ userId, onSignOut }: { userId: string; onSignOut: () => Pro
         )}
         {isSaving && <p className="auth-message" role="status">Syncing your changes…</p>}
         {view==='Overview' && <Overview data={data} streak={streak} greet={greet} todayLabel={todayLabel} dayOfYear={dayOfYear} completion={completion} completedCount={completedCount} today={today} todayMood={todayMood} taskKeys={taskKeys} toggleTask={toggleTask} setView={setView}/>}
+        {view==='Wellness' && <WellnessSection data={data} today={today} taskKeys={taskKeys} onNavigate={setView} showPeriodLink={data.preferences.cycleTrackingEnabled}/>}
+        {view==='Workout' && <WorkoutSection workouts={data.workouts} today={today} onSave={saveWorkout} onDelete={deleteWorkout}/>}
+        {view==='Food' && <FoodSection foodEntries={data.foodEntries} today={today} onSave={saveFoodEntry} onDelete={deleteFoodEntry}/>}
+        {view==='Period Tracker' && data.preferences.cycleTrackingEnabled && <PeriodTrackerSection periodEntries={data.periodEntries} today={today} onSave={savePeriodEntry} onDelete={deletePeriodEntry}/>}
         {view==='Year in Pixels' && <YearPixels year={year} today={today} setYear={setYear} moods={data.moods} moodColors={data.preferences.moodColors} setCheckIn={(date:string)=>{setCheckInDate(date);setSelectedMood(data.moods[date]?.mood || 'Happy');setCheckIn(true)}}/>}
         {view==='My Trackers' && <Trackers data={data} setData={setData} today={today} openCreate={()=>setCreateTracker(true)}/>} 
         {view==='Goals & Challenges' && <Goals data={data} setData={setData} today={today} openCreate={()=>setCreateGoal(true)}/>} 
         {view==='Daily Journal' && <Journal data={data} setData={setData} today={today} setToast={setToast}/>}
         {view==='My Achievements' && <Achievements data={data}/>} 
         {view==='Growth Insights' && <Insights data={data}/>} 
-        {view==='Settings' && <Settings data={data} setData={setData} resetData={resetData}/>} 
+        {view==='Settings' && <Settings data={data} updatePreferences={updatePreferences} resetData={resetData}/>}
       </div>
     </main>
 
-    <nav className="mobile-nav">{nav.slice(0,5).map(([Icon,label])=> <button key={label} className={view===label?'active':''} onClick={()=>setView(label)}><Icon size={20}/><span>{label.split(' ')[0]}</span></button>)}</nav>
+    <nav className="mobile-nav" style={{ gridTemplateColumns: `repeat(${mobileNav.length}, minmax(0, 1fr))` }}>{mobileNav.map(([Icon,label])=> <button key={label} className={view===label?'active':''} onClick={()=>setView(label)}><Icon size={20}/><span>{label === 'Period Tracker' ? 'Period' : label.split(' ')[0]}</span></button>)}</nav>
 
     <AnimatePresence>{checkIn && <motion.div className="modal-backdrop" initial={{opacity:0}} animate={{opacity:1}} exit={{opacity:0}} onMouseDown={()=>setCheckIn(false)}><motion.div className="modal checkin-modal" initial={{y:30,scale:.96}} animate={{y:0,scale:1}} exit={{y:20,scale:.96}} onMouseDown={e=>e.stopPropagation()}><button className="modal-close" onClick={()=>setCheckIn(false)}><X size={18}/></button><div className="modal-icon"><Sun size={24}/></div><h2>How are you feeling?</h2><p>{checkInDate===today?'Today':checkInDate} · Take a breath and check in with yourself.</p><div className="mood-options">{Object.entries(data.preferences.moodColors).map(([mood,color])=> <button key={mood} className={selectedMood===mood?'selected':''} onClick={()=>setSelectedMood(mood)}><span style={{background:color}}/><strong>{mood}</strong></button>)}</div><button className="primary-button" onClick={saveMood}>Save check-in <Check size={17}/></button></motion.div></motion.div>}</AnimatePresence>
 
@@ -1433,6 +1594,7 @@ function Overview({data,greet,todayLabel,dayOfYear,completion,completedCount,tod
   <section className="card week-card"><div className="card-heading"><div><p className="eyebrow">ACTIVITY</p><h2>This week</h2></div><span className="trend">↗ 12%</span></div><div className="chart-wrap"><ResponsiveContainer width="100%" height="100%"><AreaChart data={chart}><defs><linearGradient id="activity" x1="0" y1="0" x2="0" y2="1"><stop offset="5%" stopColor="#829B83" stopOpacity={.28}/><stop offset="95%" stopColor="#829B83" stopOpacity={0}/></linearGradient></defs><CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#eeeae2"/><XAxis dataKey="d" axisLine={false} tickLine={false} tick={{fill:'#9a9a90',fontSize:12}}/><YAxis hide/><Tooltip/><Area type="monotone" dataKey="v" stroke="#829B83" strokeWidth={3} fill="url(#activity)"/></AreaChart></ResponsiveContainer></div></section>
   <section className="card quote-card"><div className="quote-art">✦</div><p>“The secret of getting ahead is getting started.”</p><span>— Mark Twain</span></section>
   <section className="card goals-card"><div className="card-heading"><div><p className="eyebrow">GOALS</p><h2>In bloom</h2></div><button onClick={()=>setView('Goals & Challenges')}>View all</button></div>{data.goals.slice(0,2).map((g:any,i:number)=><div className="goal-mini" key={g.id}><div className="goal-icon" style={{background:i?'#F5E7C6':'#DDE8DC'}}>{i?'📖':'🌿'}</div><div><strong>{g.title}</strong><div className="progress"><span style={{width:`${i?40:62}%`}}/></div></div><b>{i?40:62}%</b></div>)}</section></div>
+  <WellnessSnapshot data={data} today={today} taskKeys={taskKeys} onNavigate={setView} showPeriodLink={data.preferences.cycleTrackingEnabled}/>
  </>
 }
 
@@ -1518,12 +1680,25 @@ function Insights({data}:any){
  return <><div className="section-heading"><div><p className="eyebrow">PATTERNS WITH KINDNESS</p><h1>Growth Insights</h1><p>Useful patterns, never judgments.</p></div></div><div className="insights-grid"><section className="card mood-insight"><div className="card-heading"><div><p className="eyebrow">MOOD</p><h2>Your emotional weather</h2></div></div><div className="pie-wrap"><ResponsiveContainer width="100%" height="100%"><PieChart><Pie data={pie.length?pie:[{name:'No data',value:1,color:'#E8E5DD'}]} innerRadius={58} outerRadius={82} dataKey="value" paddingAngle={3}>{(pie.length?pie:[{name:'No data',value:1,color:'#E8E5DD'}]).map(e=><Cell key={e.name} fill={e.color}/>)}</Pie></PieChart></ResponsiveContainer><div className="pie-center"><strong>{dominant?Math.round(dominant.value/total*100)+'%':'—'}</strong><span>{dominant?.name||'No data'}</span></div></div><div className="pie-legend">{pie.map(e=><span key={e.name}><i style={{background:e.color}}/> {e.name} <b>{Math.round(e.value/total*100)}%</b></span>)}</div></section><section className="card radar-card"><div className="card-heading"><div><p className="eyebrow">TEMPERAMENT</p><h2>Your balance</h2></div></div><div className="radar-wrap"><ResponsiveContainer width="100%" height="100%"><RadarChart data={radar}><PolarGrid stroke="#E7E4DA"/><PolarAngleAxis dataKey="s" tick={{fill:'#77796F',fontSize:11}}/><Radar dataKey="v" stroke={data.preferences.accent} fill={data.preferences.accent} fillOpacity={.25}/></RadarChart></ResponsiveContainer></div></section><section className="card insight-summary"><Sparkles size={20}/><p className="eyebrow">WEEKLY REFLECTION</p><h2>{happyCount>moodEntries.length/2?'Your recorded mood pattern feels hopeful.':'A little reflection can reveal useful patterns.'}</h2><p>{reflection}</p><button>View tracker records <ChevronRight size={15}/></button></section> </div></>
  }
 
- function Settings({data,setData,resetData}:any){
- const updatePrefs=(patch:Partial<Preferences>)=>setData((d:AppData)=>({...d,preferences:{...d.preferences,...patch}}))
- const setMoodColor=(mood:string,color:string)=>setData((d:AppData)=>({...d,preferences:{...d.preferences,moodColors:{...d.preferences.moodColors,[mood]:color}}}))
+ function Settings({
+  data,
+  updatePreferences,
+  resetData,
+ }: {
+  data: AppData
+  updatePreferences: (patch: Partial<Preferences>, persistImmediately?: boolean) => void
+  resetData: () => void
+ }){
+  const updatePrefs=(patch:Partial<Preferences>)=>updatePreferences(patch)
+  const setMoodColor=(mood:string,color:string)=>updatePreferences({moodColors:{...data.preferences.moodColors,[mood]:color}})
  const themes=['Midnight','Ivory','Lavender'] as const
  return <><div className="section-heading"><div><p className="eyebrow">MAKE IT YOURS</p><h1>Settings</h1><p>Shape DAYFOLIO to feel like you.</p></div></div><div className="settings-layout">
- <section className="card settings-card"><h2>Profile</h2><div className="setting-row"><div><strong>Name</strong><small>How you appear in DAYFOLIO</small></div><input aria-label="Profile name" value={data.preferences.name} onChange={e=>updatePrefs({name:e.target.value})}/></div><div className="setting-row"><div><strong>Private data</strong><small>Your data is synced to your account</small></div><Lock size={18}/></div></section>
+ <section className="card settings-card"><h2>Profile</h2>
+  <div className="setting-row"><div><strong>Display name</strong><small>How you appear in DAYFOLIO</small></div><input aria-label="Profile name" value={data.preferences.name} onChange={e=>updatePrefs({name:e.target.value})}/></div>
+  <div className="setting-row"><div><strong>Gender</strong><small>Optional profile detail</small></div><select aria-label="Gender" value={data.preferences.gender} onChange={e=>updatePreferences({gender:e.target.value as Gender}, true)}><option>Female</option><option>Male</option><option>Prefer not to say</option><option>Other</option></select></div>
+  <div className="setting-row"><div><strong>Menstrual cycle tracking</strong><small>Optional and independent of gender. Turning it off hides the tracker without deleting records.</small></div><label className="wellness-toggle"><input type="checkbox" checked={data.preferences.cycleTrackingEnabled} onChange={e=>updatePreferences({cycleTrackingEnabled:e.target.checked}, true)}/><span>Enable</span></label></div>
+  <div className="setting-row"><div><strong>Private data</strong><small>Your data is synced to your account</small></div><Lock size={18}/></div>
+ </section>
  <section className="card settings-card"><h2>Appearance</h2><div className="setting-row theme-row"><div><strong>Theme</strong><small>{data.preferences.theme}</small></div><div className="theme-options">{themes.map(theme=><button key={theme} aria-label={`${theme} theme`} className={data.preferences.theme===theme?'selected':''} onClick={()=>updatePrefs({theme})}>{theme}</button>)}</div></div><div className="setting-row"><div><strong>Accent colour</strong><small>Used throughout the interface</small></div><input aria-label="Accent colour" type="color" value={data.preferences.accent} onChange={e=>updatePrefs({accent:e.target.value})}/></div><div className="setting-row mood-colors"><div><strong>Mood colours</strong><small>Personalise your year in pixels</small></div><div>{Object.entries(data.preferences.moodColors).map(([mood,color])=><label key={mood}>{mood}<input aria-label={`${mood} mood colour`} type="color" value={color as string} onChange={e=>setMoodColor(mood,e.target.value)}/></label>)}</div></div></section>
  <section className="card settings-card danger"><h2>Data</h2><div className="setting-row"><div><strong>Reset demo data</strong><small>Restore the original sample experience</small></div><button onClick={resetData}><RotateCcw size={15}/> Reset</button></div></section></div></>
 }
