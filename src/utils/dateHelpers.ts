@@ -54,3 +54,16 @@ export function formatLocalDate(date: string): string {
 export function isFutureDateInCurrentMonth(date: string, today: string): boolean {
   return date.slice(0, 7) === today.slice(0, 7) && date > today
 }
+
+export function formatShortDate(date: string): string {
+  const [year, month, day] = date.split('-').map(Number)
+  return new Date(year, month - 1, day, 12).toLocaleDateString('en-US', {
+    month: 'short',
+    day: 'numeric',
+  })
+}
+
+export function formatShortWeekday(date: string): string {
+  const [year, month, day] = date.split('-').map(Number)
+  return new Date(year, month - 1, day, 12).toLocaleDateString('en-US', { weekday: 'short' })
+}

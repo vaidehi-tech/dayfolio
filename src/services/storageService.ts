@@ -1,5 +1,6 @@
 import type {
   Achievement,
+  DataOrigin,
   DataUpdater,
   InnerQuestStorageEnvelope,
   JournalEntry,
@@ -8,6 +9,7 @@ import type {
   LegacyGoalRecord,
   LegacyMoodRecord,
   MigrationMetadata,
+  RecordOrigin,
   SMARTGoal,
   Tracker,
   UserPreferences,
@@ -150,6 +152,8 @@ function createEmptyEnvelope(
     migration?: MigrationMetadata
     legacy?: LegacyDayfolioRecords
     profile?: InnerQuestStorageEnvelope['profile']
+    dataOrigin?: DataOrigin
+    recordOrigins?: Record<string, RecordOrigin>
   } = {},
 ): InnerQuestStorageEnvelope {
   const timestamp = options.now ?? nowIso()
@@ -179,6 +183,8 @@ function createEmptyEnvelope(
     tasks: {},
     legacy: options.legacy ?? emptyLegacyRecords(),
     migration: options.migration ?? makeMigration('fresh', null, timestamp),
+    dataOrigin: options.dataOrigin ?? 'empty',
+    recordOrigins: options.recordOrigins ?? {},
   }
 }
 
@@ -380,7 +386,7 @@ function convertLegacyData(
   const journalEntries = uniqueById(migrateJournalEntries(raw.journals, profileId, timestamp))
   const achievements = uniqueById(migrateAchievements(raw.achievements, profileId, timestamp))
 
-  return {
+  const envelope: InnerQuestStorageEnvelope = {
     ...createEmptyEnvelope({ now: timestamp, profile, legacy }),
     goals,
     trackers,
@@ -388,7 +394,9 @@ function convertLegacyData(
     achievements,
     tasks: { ...taskRecords },
     migration: makeMigration('migrated', DAYFOLIO_STORAGE_KEY, timestamp),
+    dataOrigin: 'migrated',
   }
+  return { ...envelope, recordOrigins: collectRecordOrigins(envelope, 'migrated') }
 }
 
 function makeDemoEnvelope(
@@ -429,7 +437,7 @@ function makeDemoEnvelope(
     })),
   }
   const envelope = convertLegacyData(demoRaw, timestamp, null)
-  return {
+  const demoEnvelope: InnerQuestStorageEnvelope = {
     ...envelope,
     profile: { ...envelope.profile, id: profileId },
     goals: envelope.goals.map((goal) => ({ ...goal, profileId })),
@@ -443,7 +451,9 @@ function makeDemoEnvelope(
       corruptedInnerQuestData: legacy.corruptedInnerQuestData,
     },
     migration,
+    dataOrigin: 'demo',
   }
+  return { ...demoEnvelope, recordOrigins: collectRecordOrigins(demoEnvelope, 'demo') }
 }
 
 export function migrateData(): InnerQuestStorageEnvelope {
@@ -545,26 +555,59 @@ export function updateData(updater: DataUpdater): InnerQuestStorageEnvelope {
 }
 
 export function resetData(): InnerQuestStorageEnvelope {
+  return resetDataWithStatus().data
+}
+
+export function resetDataWithStatus(): { data: InnerQuestStorageEnvelope; saved: boolean } {
   const current = getData()
   const timestamp = nowIso()
   const reset = createEmptyEnvelope({
     now: timestamp,
     migration: current.migration,
     legacy: current.legacy,
+    dataOrigin: 'user',
+    recordOrigins: {},
     profile: {
       ...current.profile,
       points: 0,
       updatedAt: timestamp,
     },
   })
-  saveData(reset)
-  return reset
+  const saved = saveData(reset)
+  return { data: saved ? reset : current, saved }
 }
 
 export function restoreDemoData(): InnerQuestStorageEnvelope {
+  return restoreDemoDataWithStatus().data
+}
+
+export function restoreDemoDataWithStatus(): { data: InnerQuestStorageEnvelope; saved: boolean } {
   const current = getData()
   const timestamp = nowIso()
   const demo = makeDemoEnvelope(timestamp, current.migration, current.legacy)
-  saveData(demo)
-  return demo
+  const saved = saveData(demo)
+  return { data: saved ? demo : current, saved }
+}
+
+function collectRecordOrigins(
+  envelope: InnerQuestStorageEnvelope,
+  origin: RecordOrigin,
+): Record<string, RecordOrigin> {
+  const recordOrigins: Record<string, RecordOrigin> = {}
+  const mark = (kind: string, id: string) => { recordOrigins[`${kind}:${id}`] = origin }
+  mark('profile', envelope.profile.id)
+  envelope.baselineAssessments.forEach((record) => mark('baseline', record.id))
+  envelope.goals.forEach((record) => mark('goal', record.id))
+  envelope.goalMilestones.forEach((record) => mark('milestone', record.id))
+  envelope.temperamentAssessments.forEach((record) => mark('temperament', record.id))
+  envelope.dailyCheckIns.forEach((record) => mark('check-in', record.id))
+  envelope.resolutions.forEach((record) => mark('resolution', record.id))
+  envelope.resolutionDailyLogs.forEach((record) => mark('resolution-log', record.id))
+  envelope.growthAssessments.forEach((record) => mark('growth', record.id))
+  envelope.achievements.forEach((record) => mark('achievement', record.id))
+  envelope.journalEntries.forEach((record) => mark('journal', record.date))
+  envelope.trackers.forEach((record) => mark('tracker', record.id))
+  envelope.legacy.moodRecords.forEach((record) => mark('mood', record.date))
+  Object.keys(envelope.tasks).forEach((key) => mark('task', key))
+  return recordOrigins
 }

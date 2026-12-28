@@ -1,4 +1,4 @@
-import { addLocalDays } from './dateHelpers.ts'
+import { addLocalDays, formatShortWeekday, recentLocalDates } from './dateHelpers.ts'
 
 export interface TaskCompletionTransition {
   tasks: Record<string, boolean>
@@ -40,4 +40,29 @@ export function calculateStreak(tasks: Record<string, boolean>, today: string): 
     streak += 1
   }
   return streak
+}
+
+export interface WeeklyActivityPoint {
+  date: string
+  label: string
+  completed: number
+  total: number
+  activity: number
+}
+
+export function buildWeeklyActivity(
+  tasks: Record<string, boolean>,
+  today: string,
+  taskIds: string[],
+): WeeklyActivityPoint[] {
+  return recentLocalDates(today, 7).reverse().map((date) => {
+    const completed = taskIds.filter((taskId) => tasks[`${date}-${taskId}`]).length
+    return {
+      date,
+      label: formatShortWeekday(date),
+      completed,
+      total: taskIds.length,
+      activity: taskIds.length ? Math.round((completed / taskIds.length) * 100) : 0,
+    }
+  })
 }

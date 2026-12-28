@@ -1,6 +1,17 @@
 export type EntityId = string
 export type ISODateTime = string
 export type LocalDate = string
+export type RecordOrigin = 'demo' | 'user' | 'migrated'
+export type DataOrigin = RecordOrigin | 'empty'
+export type AppView =
+  | 'Overview'
+  | 'Year in Pixels'
+  | 'My Trackers'
+  | 'Goals & Challenges'
+  | 'Daily Journal'
+  | 'My Achievements'
+  | 'Growth Insights'
+  | 'Settings'
 
 export type ThemeName = 'Ivory' | 'Sage' | 'Lavender' | 'Midnight'
 export type TemperamentType = 'Fear' | 'Rage' | 'Courage' | 'Peace'
@@ -220,6 +231,8 @@ export interface InnerQuestStorageEnvelope {
   tasks: Record<string, boolean>
   legacy: LegacyDayfolioRecords
   migration: MigrationMetadata
+  dataOrigin?: DataOrigin
+  recordOrigins?: Record<string, RecordOrigin>
 }
 
 export type DataUpdater = (

@@ -1,72 +1,36 @@
 import { useEffect, useRef, useState } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import {
-  LayoutDashboard, Grid3X3, SlidersHorizontal, Target, BookOpen, Trophy,
-  TrendingUp, Settings as SettingsIcon, Plus, Check, ChevronLeft, ChevronRight, X,
-  Flame, Sparkles, Sun, Droplets, Moon, Footprints, Heart, Search,
-  CalendarDays, MoreHorizontal, Trash2, RotateCcw, Lock
+  SlidersHorizontal, Target, Plus, Check, ChevronLeft, ChevronRight, X,
+  Sparkles, Sun, Droplets, Moon, Footprints, Heart, Search,
+  CalendarDays, Trash2, RotateCcw, Lock
 } from 'lucide-react'
-import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis, PieChart, Pie, Cell, RadarChart, PolarGrid, PolarAngleAxis, Radar } from 'recharts'
+import { ResponsiveContainer, PieChart, Pie, Cell, RadarChart, PolarGrid, PolarAngleAxis, Radar } from 'recharts'
 import './dayfolio.css'
-import { daysInMonth, formatLocalDate, getCurrentClockSnapshot, isFutureDateInCurrentMonth, localDate, recentLocalDates } from './utils/dateHelpers'
+import { daysInMonth, formatLocalDate, getCurrentClockSnapshot, isFutureDateInCurrentMonth, recentLocalDates } from './utils/dateHelpers'
 import { calculateStreak, toggleTaskCompletion } from './utils/calculations'
+import { persistAppData, resetAppData, restoreDemoAppData } from './services/appDataAdapter'
+import type {
+  AppData,
+  AppGoal as Goal,
+  AppJournalEntry as JournalEntry,
+  AppMoodEntry as MoodEntry,
+  AppPreferences as Preferences,
+  AppTracker as Tracker,
+} from './services/appDataAdapter'
+import AppLayout from './components/layout/AppLayout'
+import type { AppView } from './types/index'
+import Dashboard from './features/dashboard/Dashboard'
 
-type View = 'Overview' | 'Year in Pixels' | 'My Trackers' | 'Goals & Challenges' | 'Daily Journal' | 'My Achievements' | 'Growth Insights' | 'Settings'
-type Tracker = { id: string; name: string; category: string; color: string; icon: string; target: number; entries: Record<string, number> }
-type Goal = { id: string; title: string; category: string; target: number; end: string; completed: Record<string, boolean>; points: number }
-type MoodEntry = { mood: string; note: string }
-type JournalEntry = { text: string; gratitude: string; highlight: string }
-type Preferences = { name: string; theme: 'Ivory' | 'Sage' | 'Lavender' | 'Midnight'; accent: string; moodColors: Record<string, string> }
-type AppData = { trackers: Tracker[]; goals: Goal[]; moods: Record<string, MoodEntry>; journals: Record<string, JournalEntry>; points: number; tasks: Record<string, boolean>; preferences: Preferences }
-
-const nav = [
-  [LayoutDashboard, 'Overview'], [Grid3X3, 'Year in Pixels'], [SlidersHorizontal, 'My Trackers'],
-  [Target, 'Goals & Challenges'], [BookOpen, 'Daily Journal'], [Trophy, 'My Achievements'],
-  [TrendingUp, 'Growth Insights'], [SettingsIcon, 'Settings']
-] as const
-
-const moodColors: Record<string, string> = { Amazing: '#829B83', Happy: '#F0DFA5', Neutral: '#B9A5CC', Sad: '#AAB7C8', Stressed: '#E8B9A7' }
 const INITIAL_CLOCK = getCurrentClockSnapshot()
 
-function demoData(): AppData {
-  const today = new Date()
-  const moods: Record<string, MoodEntry> = {}
-  const tasks: Record<string, boolean> = {}
-  const moodNames = ['Amazing','Happy','Happy','Neutral','Amazing','Sad','Happy','Stressed']
-  for (let i=0;i<30;i++) {
-    const d = new Date(today); d.setDate(today.getDate()-i)
-    moods[localDate(d)] = { mood: moodNames[i % moodNames.length], note: '' }
-  }
-  const todayKey = localDate(today)
-  tasks[todayKey+'-water']=true; tasks[todayKey+'-move']=true
-  return {
-    points: 245,
-    preferences: { name: 'Parth', theme: 'Ivory', accent: '#829B83', moodColors: { ...moodColors } },
-    moods,
-    tasks,
-    journals: { [todayKey]: { text: 'Today felt calm and productive. I made space for the things that matter.', gratitude: 'A slow morning, good coffee, and a clear plan.', highlight: 'Completed a focused study session.' } },
-    trackers: [
-      { id:'water', name:'Water', category:'Health', color:'#77A6B6', icon:'droplet', target:8, entries:{} },
-      { id:'sleep', name:'Sleep', category:'Health', color:'#B9A5CC', icon:'moon', target:8, entries:{ [todayKey]:7 } },
-      { id:'move', name:'Movement', category:'Health', color:'#829B83', icon:'footprints', target:30, entries:{ [todayKey]:25 } },
-      { id:'study', name:'Study', category:'Learning', color:'#E8B9A7', icon:'book', target:2, entries:{} }
-    ],
-    goals: [
-      { id:'goal-1', title:'Move every day', category:'Health', target:30, end:'2026-01-28', points:100, completed:{} },
-      { id:'goal-2', title:'Read 5 books', category:'Learning', target:5, end:'2026-03-28', points:150, completed:{} }
-    ]
-  }
-}
-
-function App() {
-  const [data, setData] = useState<AppData>(() => {
-    try {
-      const saved = JSON.parse(localStorage.getItem('dayfolio-data') || 'null') as AppData | null
-      if (!saved) return demoData()
-      return { ...demoData(), ...saved, preferences: { ...demoData().preferences, ...(saved.preferences || {}) } }
-    } catch { return demoData() }
+function App({ initialData }: { initialData: AppData }) {
+  const [data, setData] = useState<AppData>(initialData)
+  const updateAppData = (updater: Parameters<typeof setData>[0]) => setData(current => {
+    const updated = typeof updater === 'function' ? updater(current) : updater
+    return updated === current ? current : { ...updated, dataOrigin: 'user' }
   })
-  const [view, setView] = useState<View>('Overview')
+  const [view, setView] = useState<AppView>('Overview')
   const [clock, setClock] = useState(INITIAL_CLOCK)
   const [year, setYear] = useState(INITIAL_CLOCK.year)
   const [checkIn, setCheckIn] = useState(false)
@@ -77,8 +41,19 @@ function App() {
   const [checkInDate, setCheckInDate] = useState(INITIAL_CLOCK.today)
   const previousClockDate = useRef(INITIAL_CLOCK.today)
   const previousClockYear = useRef(INITIAL_CLOCK.year)
+  const storageWarningShown = useRef(false)
 
-  useEffect(() => localStorage.setItem('dayfolio-data', JSON.stringify(data)), [data])
+  useEffect(() => {
+    const result = persistAppData(data)
+    if (!result.saved) {
+      if (!storageWarningShown.current) {
+        storageWarningShown.current = true
+        setToast('Your changes could not be saved on this device')
+      }
+      return
+    }
+    storageWarningShown.current = false
+  }, [data])
   useEffect(() => {
     const refreshClock = () => setClock(getCurrentClockSnapshot())
     const refreshWhenVisible = () => {
@@ -113,12 +88,10 @@ function App() {
   useEffect(() => { if (!toast) return; const t=setTimeout(()=>setToast(''),2400); return()=>clearTimeout(t) }, [toast])
 
   const { today, greeting: greet, dayOfYear, todayLabel } = clock
-  const todayMood = data.moods[today]?.mood
-
   const saveMood = () => {
     const key = checkInDate + '-checkin'
     const awardedKey = key + '-awarded'
-    setData(d => {
+    updateAppData(d => {
       const alreadyAwarded = d.tasks[awardedKey]
       return {
         ...d,
@@ -133,11 +106,11 @@ function App() {
   const toggleTask = (id: string) => {
     const key = `${today}-${id}`
     const transition = toggleTaskCompletion(data.tasks, data.points, key)
-    setData(current => {
+    updateAppData(current => {
       const latest = toggleTaskCompletion(current.tasks, current.points, key)
       return { ...current, tasks: latest.tasks, points: latest.points }
     })
-    if (transition.awardedPoints) setToast('+5 Bloom Points')
+    if (transition.awardedPoints) setToast('+5 Growth points')
   }
 
   const taskKeys=['water','move','study','journal']
@@ -145,64 +118,41 @@ function App() {
   const completion=Math.round(completedCount/taskKeys.length*100)
   const streak = calculateStreak(data.tasks, today)
 
-  const resetData=()=>{ setData(demoData()); setToast('Demo data restored') }
+  const restoreDemo=()=>{
+    const result=restoreDemoAppData()
+    if (!result.saved) { setToast('Demo data could not be saved on this device'); return }
+    setData(result.data)
+    setToast('Demo data restored')
+  }
+  const resetData=()=>{
+    if (!window.confirm('Clear active InnerQuest data? Your original Dayfolio backup will remain untouched.')) return
+    const result=resetAppData()
+    if (!result.saved) { setToast('InnerQuest data could not be cleared on this device'); return }
+    setData(result.data)
+    setToast('InnerQuest data cleared')
+  }
 
-  return <div className="app-shell">
-    <aside className="sidebar">
-      <div className="brand"><div className="brand-mark"><Sparkles size={18}/></div><span>DAYFOLIO</span></div>
-      <nav>{nav.map(([Icon,label]) => <button key={label} className={view===label?'active':''} onClick={()=>setView(label)}><Icon size={19}/><span>{label}</span></button>)}</nav>
-      <div className="sidebar-bottom">
-        <button className="checkin-button" onClick={()=>{setCheckInDate(today);setCheckIn(true)}}><Plus size={18}/> Daily check-in</button>
-        <div className="profile"><div className="avatar">{data.preferences.name.charAt(0).toUpperCase() || 'P'}</div><div><strong>{data.preferences.name}</strong><small>Blooming · {data.points} pts</small></div><MoreHorizontal size={18}/></div>
-      </div>
-    </aside>
-
-    <main>
-      <header className="topbar">
-        <div className="mobile-brand"><Sparkles size={17}/> DAYFOLIO</div>
-        <div className="top-actions"><button className="icon-button"><Search size={18}/></button><button className="points-pill"><Flame size={16}/> {data.points} pts</button></div>
-      </header>
-
-      <div className="page">
-        {view==='Overview' && <Overview data={data} streak={streak} greet={greet} todayLabel={todayLabel} dayOfYear={dayOfYear} completion={completion} completedCount={completedCount} today={today} todayMood={todayMood} taskKeys={taskKeys} toggleTask={toggleTask} setView={setView}/>}
+  return <AppLayout activeView={view} name={data.preferences.name} points={data.points} onNavigate={setView} onCheckIn={()=>{setCheckInDate(today);setCheckIn(true)}}>
+        {view==='Overview' && <Dashboard data={data} streak={streak} greeting={greet} todayLabel={todayLabel} dayOfYear={dayOfYear} completion={completion} completedCount={completedCount} today={today} taskIds={taskKeys} onToggleTask={toggleTask} onNavigate={setView} onCheckIn={()=>{setCheckInDate(today);setCheckIn(true)}}/>}
         {view==='Year in Pixels' && <YearPixels year={year} today={today} setYear={setYear} moods={data.moods} moodColors={data.preferences.moodColors} setCheckIn={(date:string)=>{setCheckInDate(date);setSelectedMood(data.moods[date]?.mood || 'Happy');setCheckIn(true)}}/>}
-        {view==='My Trackers' && <Trackers data={data} setData={setData} today={today} openCreate={()=>setCreateTracker(true)}/>} 
-        {view==='Goals & Challenges' && <Goals data={data} setData={setData} today={today} openCreate={()=>setCreateGoal(true)}/>} 
-        {view==='Daily Journal' && <Journal data={data} setData={setData} today={today}/>} 
-        {view==='My Achievements' && <Achievements data={data}/>} 
-        {view==='Growth Insights' && <Insights data={data}/>} 
-        {view==='Settings' && <Settings data={data} setData={setData} resetData={resetData}/>} 
-      </div>
-    </main>
-
-    <nav className="mobile-nav">{nav.slice(0,5).map(([Icon,label])=> <button key={label} className={view===label?'active':''} onClick={()=>setView(label)}><Icon size={20}/><span>{label.split(' ')[0]}</span></button>)}</nav>
-
+        {view==='My Trackers' && <Trackers data={data} setData={updateAppData} today={today} openCreate={()=>setCreateTracker(true)}/>}
+        {view==='Goals & Challenges' && <Goals data={data} setData={updateAppData} today={today} openCreate={()=>setCreateGoal(true)}/>}
+        {view==='Daily Journal' && <Journal data={data} setData={updateAppData} today={today}/>}
+        {view==='My Achievements' && <Achievements data={data} streak={streak}/>}
+        {view==='Growth Insights' && <Insights data={data} setView={setView}/>}
+        {view==='Settings' && <Settings data={data} setData={updateAppData} resetData={resetData} restoreDemoData={restoreDemo}/>}
     <AnimatePresence>{checkIn && <motion.div className="modal-backdrop" initial={{opacity:0}} animate={{opacity:1}} exit={{opacity:0}} onMouseDown={()=>setCheckIn(false)}><motion.div className="modal checkin-modal" initial={{y:30,scale:.96}} animate={{y:0,scale:1}} exit={{y:20,scale:.96}} onMouseDown={e=>e.stopPropagation()}><button className="modal-close" onClick={()=>setCheckIn(false)}><X size={18}/></button><div className="modal-icon"><Sun size={24}/></div><h2>How are you feeling?</h2><p>{checkInDate===today?'Today':checkInDate} · Take a breath and check in with yourself.</p><div className="mood-options">{Object.entries(data.preferences.moodColors).map(([mood,color])=> <button key={mood} className={selectedMood===mood?'selected':''} onClick={()=>setSelectedMood(mood)}><span style={{background:color}}/><strong>{mood}</strong></button>)}</div><button className="primary-button" onClick={saveMood}>Save check-in <Check size={17}/></button></motion.div></motion.div>}</AnimatePresence>
 
-    <AnimatePresence>{createTracker && <CreateTrackerModal close={()=>setCreateTracker(false)} add={(tracker: Tracker)=>{setData(d=>({...d,trackers:[...d.trackers,tracker]}));setCreateTracker(false);setToast('Tracker created')}}/>}</AnimatePresence>
-        <AnimatePresence>{createGoal && <CreateGoalModal close={()=>setCreateGoal(false)} add={(goal: Goal)=>{setData(d=>({...d,goals:[...d.goals,goal]}));setCreateGoal(false);setToast('Goal created')}}/>}</AnimatePresence>
+    <AnimatePresence>{createTracker && <CreateTrackerModal close={()=>setCreateTracker(false)} add={(tracker: Tracker)=>{updateAppData(d=>({...d,trackers:[...d.trackers,tracker]}));setCreateTracker(false);setToast('Tracker created')}}/>}</AnimatePresence>
+      <AnimatePresence>{createGoal && <CreateGoalModal close={()=>setCreateGoal(false)} add={(goal: Goal)=>{updateAppData(d=>({...d,goals:[...d.goals,goal]}));setCreateGoal(false);setToast('Goal created')}}/>}</AnimatePresence>
     <AnimatePresence>{toast && <motion.div className="toast" initial={{y:20,opacity:0}} animate={{y:0,opacity:1}} exit={{y:20,opacity:0}}><Sparkles size={16}/>{toast}</motion.div>}</AnimatePresence>
-  </div>
+  </AppLayout>
 }
-
-function Overview({data,greet,todayLabel,dayOfYear,completion,completedCount,today,todayMood,taskKeys,toggleTask,setView,streak}: any){
- const chart=[{d:'Mon',v:68},{d:'Tue',v:78},{d:'Wed',v:55},{d:'Thu',v:82},{d:'Fri',v:74},{d:'Sat',v:88},{d:'Sun',v:68}]
- const taskMeta:any={water:['Drink water','8 glasses',Droplets],move:['Move your body','25 of 30 min',Footprints],study:['Study session','No entry yet',BookOpen],journal:['Write a journal','Private reflection',Heart]}
- return <>
-  <div className="welcome-row"><div><p className="eyebrow">{todayLabel} · DAY {dayOfYear}</p><h1>{greet}, {data.preferences.name} <span>☀️</span></h1><p>Here's a gentle look at your day.</p></div><div className="streak"><Flame size={20}/><div><strong>{streak} day streak</strong><small>Keep your rhythm</small></div></div></div>
-  <div className="metric-grid"><Metric label="Daily completion" value={`${completion}%`} detail={`${completedCount} of ${taskKeys.length} activities`} icon={Check} color="sage"/><Metric label="Bloom points" value={data.points} detail="A little growth counts" icon={Sparkles} color="lavender"/><Metric label="Today's mood" value={todayMood || 'Not checked'} detail="Make a moment for yourself" icon={Sun} color="peach"/></div>
-  <div className="dashboard-grid"><section className="card today-card"><div className="card-heading"><div><p className="eyebrow">TODAY</p><h2>Your gentle plan</h2></div><button onClick={()=>setView('My Trackers')}>View all <ChevronRight size={15}/></button></div><div className="task-list">{taskKeys.map((id:string)=>{const [title,detail,Icon]=taskMeta[id];const done=data.tasks[today+'-'+id];return <button key={id} className={`task ${done?'done':''}`} onClick={()=>toggleTask(id)}><span className="task-check">{done?<Check size={16}/>:null}</span><div className="task-icon"><Icon size={17}/></div><div className="task-copy"><strong>{title}</strong><small>{detail}</small></div><MoreHorizontal size={17}/></button>})}</div></section>
-  <section className="card week-card"><div className="card-heading"><div><p className="eyebrow">ACTIVITY</p><h2>This week</h2></div><span className="trend">↗ 12%</span></div><div className="chart-wrap"><ResponsiveContainer width="100%" height="100%"><AreaChart data={chart}><defs><linearGradient id="activity" x1="0" y1="0" x2="0" y2="1"><stop offset="5%" stopColor="#829B83" stopOpacity={.28}/><stop offset="95%" stopColor="#829B83" stopOpacity={0}/></linearGradient></defs><CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#eeeae2"/><XAxis dataKey="d" axisLine={false} tickLine={false} tick={{fill:'#9a9a90',fontSize:12}}/><YAxis hide/><Tooltip/><Area type="monotone" dataKey="v" stroke="#829B83" strokeWidth={3} fill="url(#activity)"/></AreaChart></ResponsiveContainer></div></section>
-  <section className="card quote-card"><div className="quote-art">✦</div><p>“The secret of getting ahead is getting started.”</p><span>— Mark Twain</span></section>
-  <section className="card goals-card"><div className="card-heading"><div><p className="eyebrow">GOALS</p><h2>In bloom</h2></div><button onClick={()=>setView('Goals & Challenges')}>View all</button></div>{data.goals.slice(0,2).map((g:any,i:number)=><div className="goal-mini" key={g.id}><div className="goal-icon" style={{background:i?'#F5E7C6':'#DDE8DC'}}>{i?'📖':'🌿'}</div><div><strong>{g.title}</strong><div className="progress"><span style={{width:`${i?40:62}%`}}/></div></div><b>{i?40:62}%</b></div>)}</section></div>
- </>
-}
-
-function Metric({label,value,detail,icon:Icon,color}:any){return <div className="metric-card"><div className={`metric-icon ${color}`}><Icon size={20}/></div><div><span>{label}</span><strong>{value}</strong><small>{detail}</small></div></div>}
 
 function YearPixels({year,today,setYear,moods,moodColors,setCheckIn}:any){
  const months=['January','February','March','April','May','June','July','August','September','October','November','December']
- return <><div className="section-heading"><div><p className="eyebrow">YOUR YEAR</p><h1>Year in Pixels</h1><p>Every day is a small part of the whole.</p></div><div className="year-switch"><button onClick={()=>setYear(year-1)}><ChevronLeft size={18}/></button><strong>{year}</strong><button onClick={()=>setYear(year+1)}><ChevronRight size={18}/></button></div></div><div className="pixels-layout"><div className="pixels-card card">{months.map((month,m)=>{const count=daysInMonth(year,m);return <div className="month-grid" key={month}><h3>{month.slice(0,3)}</h3><div className="month-squares">{Array.from({length:count},(_,i)=>{const key=`${year}-${String(m+1).padStart(2,'0')}-${String(i+1).padStart(2,'0')}`;const mood=moods[key]?.mood;return <button key={key} title={`${month} ${i+1}: ${mood||'Unrecorded'}`} className="pixel" style={{background:mood?moodColors[mood]:isFutureDateInCurrentMonth(key,today)?'#F1F0EA':'#ECEBE5'}} onClick={()=>setCheckIn(key)}><span>{i+1}</span></button>})}</div></div>})}</div><aside className="pixels-side"><div className="card legend-card"><h3>Mood palette</h3>{Object.entries(moodColors).map(([m,c])=><div className="legend-row" key={m}><span style={{background:c as string}}/><strong>{m}</strong><small>{Object.values(moods).filter((x:any)=>x.mood===m).length} days</small></div>)}</div><div className="card insight-card"><Sparkles size={18}/><div><strong>December looks brighter</strong><p>You recorded happier moods 18% more often this month.</p></div></div></aside></div></>
+ const currentMonthEntries=Object.keys(moods).filter(date=>date.slice(0,7)===today.slice(0,7)).length
+ return <><div className="section-heading"><div><p className="eyebrow">YOUR YEAR</p><h1>Year in Pixels</h1><p>Every day is a small part of the whole.</p></div><div className="year-switch"><button onClick={()=>setYear(year-1)}><ChevronLeft size={18}/></button><strong>{year}</strong><button onClick={()=>setYear(year+1)}><ChevronRight size={18}/></button></div></div><div className="pixels-layout"><div className="pixels-card card">{months.map((month,m)=>{const count=daysInMonth(year,m);return <div className="month-grid" key={month}><h3>{month.slice(0,3)}</h3><div className="month-squares">{Array.from({length:count},(_,i)=>{const key=`${year}-${String(m+1).padStart(2,'0')}-${String(i+1).padStart(2,'0')}`;const mood=moods[key]?.mood;return <button key={key} title={`${month} ${i+1}: ${mood||'Unrecorded'}`} className="pixel" style={{background:mood?moodColors[mood]:isFutureDateInCurrentMonth(key,today)?'#F1F0EA':'#ECEBE5'}} onClick={()=>setCheckIn(key)}><span>{i+1}</span></button>})}</div></div>})}</div><aside className="pixels-side"><div className="card legend-card"><h3>Mood palette</h3>{Object.entries(moodColors).map(([m,c])=><div className="legend-row" key={m}><span style={{background:c as string}}/><strong>{m}</strong><small>{Object.values(moods).filter((x:any)=>x.mood===m).length} days</small></div>)}</div><div className="card insight-card"><Sparkles size={18}/><div><strong>This month</strong><p>{currentMonthEntries} mood check-ins recorded.</p></div></div></aside></div></>
 }
 
 function Trackers({data,setData,today,openCreate}:any){
@@ -235,31 +185,37 @@ function Journal({data,setData,today}:any){
 function Achievements({data}:any){const items=[['First Step','Your first completed activity','🌱',data.points>0],['Growing','7-day streak','🌿',true],['Consistent','30-day streak','🌳',false],['Flourishing','60-day streak','🌸',false],['Unstoppable','100-day streak','🔥',false],['Goal Getter','Complete your first goal','🎯',false]];return <><div className="section-heading"><div><p className="eyebrow">YOUR LITTLE WINS</p><h1>Achievements</h1><p>Growth deserves to be celebrated.</p></div><div className="points-big"><Sparkles size={18}/><strong>{data.points}</strong><span>Bloom Points</span></div></div><div className="badge-grid">{items.map(([name,desc,icon,earned]:any)=><motion.div whileHover={{y:-4}} className={`badge-card card ${earned?'earned':'locked'}`} key={name}><div className="badge-emoji">{icon}</div><h3>{name}</h3><p>{desc}</p>{earned?<span className="earned-label"><Check size={13}/> Earned</span>:<span className="locked-label"><Lock size={13}/> Keep growing</span>}</motion.div>)}</div></>
 }
 
-function Insights({data}:any){
+function Insights({data,setView}:any){
  const moodEntries=Object.values(data.moods) as MoodEntry[]
  const moodNames=['Amazing','Happy','Neutral','Sad','Stressed']
- const pie=moodNames.map(name=>({name,value:moodEntries.filter(m=>m.mood===name).length,color:data.preferences.moodColors[name]})).filter(x=>x.value>0)
+ const pie=moodNames.map(name=>({name,value:moodEntries.filter(m=>m.mood===name).length,color:data.preferences.moodColors[name]})).filter(item=>item.value>0)
  const total=moodEntries.length||1
- const dominant=[...pie].sort((a,b)=>b.value-a.value)[0]
- const goalCount=data.goals.reduce((sum:any,g:Goal)=>sum+Object.values(g.completed).filter(Boolean).length,0)
- const trackerCount=data.trackers.reduce((sum:number,t:Tracker)=>sum+Object.keys(t.entries).length,0)
- const calmValue=(pie.find(p=>p.name==='Neutral')?.value||0)+(pie.find(p=>p.name==='Happy')?.value||0)
- const amazingValue=pie.find(p=>p.name==='Amazing')?.value||0
- const neutralValue=pie.find(p=>p.name==='Neutral')?.value||0
- const radar=[{s:'Focus',v:trackerCount?Math.min(100,trackerCount*12):30},{s:'Calm',v:calmValue||30},{s:'Energy',v:Math.min(100,amazingValue*6||35)},{s:'Consistency',v:goalCount?Math.min(100,goalCount*8):25},{s:'Courage',v:Math.min(100,moodEntries.filter(m=>m.mood==='Amazing'||m.mood==='Happy').length*5)},{s:'Peace',v:Math.min(100,neutralValue*8||40)}]
- const happyCount=moodEntries.filter(m=>m.mood==='Amazing'||m.mood==='Happy').length
- const reflection=goalCount||trackerCount?`You have recorded ${goalCount} goal completions and ${trackerCount} tracker entries. ${dominant?`${dominant.name} is your most recorded mood.`:'Keep adding reflections to reveal patterns.'}`:'There are not enough records yet. Add a mood check-in or complete a tracker to begin.'
- return <><div className="section-heading"><div><p className="eyebrow">PATTERNS WITH KINDNESS</p><h1>Growth Insights</h1><p>Useful patterns, never judgments.</p></div></div><div className="insights-grid"><section className="card mood-insight"><div className="card-heading"><div><p className="eyebrow">MOOD</p><h2>Your emotional weather</h2></div></div><div className="pie-wrap"><ResponsiveContainer width="100%" height="100%"><PieChart><Pie data={pie.length?pie:[{name:'No data',value:1,color:'#E8E5DD'}]} innerRadius={58} outerRadius={82} dataKey="value" paddingAngle={3}>{(pie.length?pie:[{name:'No data',value:1,color:'#E8E5DD'}]).map(e=><Cell key={e.name} fill={e.color}/>)}</Pie></PieChart></ResponsiveContainer><div className="pie-center"><strong>{dominant?Math.round(dominant.value/total*100)+'%':'—'}</strong><span>{dominant?.name||'No data'}</span></div></div><div className="pie-legend">{pie.map(e=><span key={e.name}><i style={{background:e.color}}/> {e.name} <b>{Math.round(e.value/total*100)}%</b></span>)}</div></section><section className="card radar-card"><div className="card-heading"><div><p className="eyebrow">TEMPERAMENT</p><h2>Your balance</h2></div></div><div className="radar-wrap"><ResponsiveContainer width="100%" height="100%"><RadarChart data={radar}><PolarGrid stroke="#E7E4DA"/><PolarAngleAxis dataKey="s" tick={{fill:'#77796F',fontSize:11}}/><Radar dataKey="v" stroke={data.preferences.accent} fill={data.preferences.accent} fillOpacity={.25}/></RadarChart></ResponsiveContainer></div></section><section className="card insight-summary"><Sparkles size={20}/><p className="eyebrow">WEEKLY REFLECTION</p><h2>{happyCount>moodEntries.length/2?'Your recorded mood pattern feels hopeful.':'A little reflection can reveal useful patterns.'}</h2><p>{reflection}</p><button>View tracker records <ChevronRight size={15}/></button></section> </div></>
- }
+ const dominant=[...pie].sort((first,second)=>second.value-first.value)[0]
+ const goalCount=data.goals.reduce((sum:number,goal:Goal)=>sum+Object.values(goal.completed).filter(Boolean).length,0)
+ const trackerCount=data.trackers.reduce((sum:number,tracker:Tracker)=>sum+Object.keys(tracker.entries).length,0)
+ const journalCount=(Object.values(data.journals) as JournalEntry[]).filter(entry=>entry.text||entry.gratitude||entry.highlight).length
+ const recordCounts=[
+  {name:'Mood records',value:moodEntries.length},
+  {name:'Journal entries',value:journalCount},
+  {name:'Tracker entries',value:trackerCount},
+  {name:'Goal check-ins',value:goalCount},
+ ]
+ const largestRecordCount=Math.max(1,...recordCounts.map(record=>record.value))
+ const radar=recordCounts.map(record=>({s:record.name,v:Math.round(record.value/largestRecordCount*100)}))
+ const reflection=`${moodEntries.length} mood entries, ${journalCount} journal entries, ${trackerCount} tracker entries, and ${goalCount} goal check-ins recorded.`
+ const pieData=pie.length?pie:[{name:'No data',value:1,color:'#E8E5DD'}]
+ return <><div className="section-heading"><div><p className="eyebrow">PATTERNS IN YOUR RECORDS</p><h1>Insights</h1><p>Explore what you have actually logged so far.</p></div></div><div className="insights-grid"><section className="card mood-insight"><div className="card-heading"><div><p className="eyebrow">MOOD CHECK-INS</p><h2>Your recorded moods</h2></div></div><div className="pie-wrap"><ResponsiveContainer width="100%" height="100%"><PieChart><Pie data={pieData} innerRadius={58} outerRadius={82} dataKey="value" paddingAngle={3}>{pieData.map(item=><Cell key={item.name} fill={item.color}/>)}</Pie></PieChart></ResponsiveContainer><div className="pie-center"><strong>{dominant?Math.round(dominant.value/total*100)+'%':'—'}</strong><span>{dominant?.name||'No data'}</span></div></div><div className="pie-legend">{pie.map(item=><span key={item.name}><i style={{background:item.color}}/> {item.name} <b>{Math.round(item.value/total*100)}%</b></span>)}</div></section><section className="card radar-card"><div className="card-heading"><div><p className="eyebrow">RECORDED ACTIVITY</p><h2>Activity mix</h2></div></div><div className="radar-wrap"><ResponsiveContainer width="100%" height="100%"><RadarChart data={radar}><PolarGrid stroke="#E7E4DA"/><PolarAngleAxis dataKey="s" tick={{fill:'#77796F',fontSize:10}}/><Radar dataKey="v" stroke={data.preferences.accent} fill={data.preferences.accent} fillOpacity={.25}/></RadarChart></ResponsiveContainer></div><p className="iq-chart-empty">Relative counts across existing activity records.</p></section><section className="card insight-summary"><Sparkles size={20}/><p className="eyebrow">YOUR RECORDS</p><h2>{dominant?`${dominant.name} is your most recorded mood.`:'Your activity will appear as you add records.'}</h2><p>{reflection}</p><button onClick={()=>setView('My Trackers')}>View trackers <ChevronRight size={15}/></button></section></div></>
+}
 
- function Settings({data,setData,resetData}:any){
+function Settings({data,setData,resetData,restoreDemoData}:any){
  const updatePrefs=(patch:Partial<Preferences>)=>setData((d:AppData)=>({...d,preferences:{...d.preferences,...patch}}))
  const setMoodColor=(mood:string,color:string)=>setData((d:AppData)=>({...d,preferences:{...d.preferences,moodColors:{...d.preferences.moodColors,[mood]:color}}}))
  const themes=['Ivory','Sage','Lavender','Midnight'] as const
- return <><div className="section-heading"><div><p className="eyebrow">MAKE IT YOURS</p><h1>Settings</h1><p>Shape DAYFOLIO to feel like you.</p></div></div><div className="settings-layout">
- <section className="card settings-card"><h2>Profile</h2><div className="setting-row"><div><strong>Name</strong><small>How you appear in DAYFOLIO</small></div><input aria-label="Profile name" value={data.preferences.name} onChange={e=>updatePrefs({name:e.target.value})}/></div><div className="setting-row"><div><strong>Private data</strong><small>Everything is stored only on this device</small></div><Lock size={18}/></div></section>
+ const originLabel=data.dataOrigin==='demo'?'Demo':data.dataOrigin==='migrated'?'Migrated':data.dataOrigin==='empty'?'Empty':'Personal'
+ return <><div className="section-heading"><div><p className="eyebrow">MAKE IT YOURS</p><h1>Settings</h1><p>Your InnerQuest space, tuned to you.</p></div></div><div className="settings-layout">
+ <section className="card settings-card"><h2>Profile</h2><div className="setting-row"><div><strong>Name</strong><small>How you appear in InnerQuest</small></div><input aria-label="Profile name" value={data.preferences.name} onChange={e=>updatePrefs({name:e.target.value})}/></div><div className="setting-row"><div><strong>Private data</strong><small>Everything is stored only on this device</small></div><Lock size={18}/></div></section>
  <section className="card settings-card"><h2>Appearance</h2><div className="setting-row theme-row"><div><strong>Theme</strong><small>{data.preferences.theme}</small></div><div className="theme-options">{themes.map(theme=><button key={theme} aria-label={`${theme} theme`} className={data.preferences.theme===theme?'selected':''} onClick={()=>updatePrefs({theme})}>{theme}</button>)}</div></div><div className="setting-row"><div><strong>Accent colour</strong><small>Used throughout the interface</small></div><input aria-label="Accent colour" type="color" value={data.preferences.accent} onChange={e=>updatePrefs({accent:e.target.value})}/></div><div className="setting-row mood-colors"><div><strong>Mood colours</strong><small>Personalise your year in pixels</small></div><div>{Object.entries(data.preferences.moodColors).map(([mood,color])=><label key={mood}>{mood}<input aria-label={`${mood} mood colour`} type="color" value={color as string} onChange={e=>setMoodColor(mood,e.target.value)}/></label>)}</div></div></section>
- <section className="card settings-card danger"><h2>Data</h2><div className="setting-row"><div><strong>Reset demo data</strong><small>Restore the original sample experience</small></div><button onClick={resetData}><RotateCcw size={15}/> Reset</button></div></section></div></>
+ <section className="card settings-card"><h2>Data</h2><div className="setting-row"><div><strong>Record source</strong><small>{originLabel} data is active; personal edits retain their own origin labels.</small></div><Lock size={18}/></div><div className="setting-row"><div><strong>Restore demo data</strong><small>Replace active records with the sample experience; keep the Dayfolio backup.</small></div><button onClick={restoreDemoData}><RotateCcw size={15}/> Restore</button></div><div className="setting-row"><div><strong>Clear InnerQuest data</strong><small>Remove active records but keep the Dayfolio backup.</small></div><button onClick={resetData}><Trash2 size={15}/> Clear data</button></div></section></div></>
 }
 
 function CreateTrackerModal({close,add,initial}:any){const [name,setName]=useState(initial?.name||'');const [category,setCategory]=useState(initial?.category||'Lifestyle');const [color,setColor]=useState(initial?.color||'#829B83');const [target,setTarget]=useState(initial?.target||1);return <motion.div className="modal-backdrop" initial={{opacity:0}} animate={{opacity:1}} exit={{opacity:0}} onMouseDown={close}><motion.div className="modal form-modal" initial={{y:30}} animate={{y:0}} exit={{y:20}} onMouseDown={e=>e.stopPropagation()}><button className="modal-close" onClick={close}><X size={18}/></button><p className="eyebrow">{initial?'EDIT TRACKER':'NEW TRACKER'}</p><h2>{initial?'Update this tracker':'What would you like to notice?'}</h2><label>Tracker name<input value={name} onChange={e=>setName(e.target.value)} placeholder="e.g. Meditation"/></label><label>Category<select value={category} onChange={e=>setCategory(e.target.value)}><option>Lifestyle</option><option>Health</option><option>Learning</option><option>Food</option></select></label><label>Daily target<input type="number" min="1" value={target} onChange={e=>setTarget(Math.max(1,Number(e.target.value)||1))}/></label><label>Colour<div className="color-row">{['#829B83','#B9A5CC','#E8B9A7','#77A6B6','#F0DFA5'].map(c=><button key={c} type="button" style={{background:c}} className={color===c?'chosen':''} onClick={()=>setColor(c)}/>)}</div></label><button className="primary-button" disabled={!name.trim()} onClick={()=>add({id:initial?.id||'tracker-'+Date.now(),name:name.trim(),category,color,icon:initial?.icon||'heart',target,entries:initial?.entries||{}})}>{initial?'Save changes':'Create tracker'}</button></motion.div></motion.div>}
