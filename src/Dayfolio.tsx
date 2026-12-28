@@ -1,20 +1,22 @@
 import { useEffect, useRef, useState } from 'react'
 
 import type { Session } from '@supabase/supabase-js'
+import type { SMARTCriteria } from './types/index'
 import { motion, AnimatePresence } from 'framer-motion'
 import {
   LayoutDashboard, Grid3X3, SlidersHorizontal, Target, BookOpen, Trophy,
   TrendingUp, Settings as SettingsIcon, Plus, Check, ChevronLeft, ChevronRight, X,
   Flame, Sparkles, Sun, Droplets, Moon, Footprints, Heart, Search,
-  CalendarDays, MoreHorizontal, Trash2, RotateCcw, Lock, LogOut, Utensils
+  CalendarDays, MoreHorizontal, Trash2, RotateCcw, Lock, LogOut, Utensils, Archive
 } from 'lucide-react'
-import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis, PieChart, Pie, Cell, RadarChart, PolarGrid, PolarAngleAxis, Radar } from 'recharts'
+import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis, PieChart, Pie, Cell } from 'recharts'
 import './dayfolio.css'
 import './wellness.css'
+import './stabilization.css'
 import AuthScreen from './AuthScreen'
 import { supabase } from './services/supabase'
-import { daysInMonth, formatLocalDate, getCurrentClockSnapshot, isFutureDateInCurrentMonth, localDate, recentLocalDates } from './utils/dateHelpers'
-import { calculateStreak, toggleTaskCompletion } from './utils/calculations'
+import { addLocalDays, daysInMonth, formatLocalDate, getCurrentClockSnapshot, isFutureDateInCurrentMonth, localDate, recentLocalDates } from './utils/dateHelpers'
+import { buildGoalCoachSuggestions, buildWeeklyTaskActivity, calculateGoalProgress, calculateSMARTScore, calculateStreak, toggleTaskCompletion } from './utils/calculations'
 import {
   FoodSection,
   PeriodTrackerSection,
@@ -46,7 +48,21 @@ import {
 
 type View = 'Overview' | 'Wellness' | 'Workout' | 'Food' | 'Period Tracker' | 'Year in Pixels' | 'My Trackers' | 'Goals & Challenges' | 'Daily Journal' | 'My Achievements' | 'Growth Insights' | 'Settings'
 type Tracker = { id: string; name: string; category: string; color: string; icon: string; target: number; entries: Record<string, number> }
-type Goal = { id: string; title: string; category: string; target: number; end: string; completed: Record<string, boolean>; points: number }
+type GoalStatus = 'active' | 'completed' | 'archived'
+type Goal = {
+  id: string
+  title: string
+  category: string
+  target: number
+  end: string
+  completed: Record<string, boolean>
+  points: number
+  description?: string
+  criteria?: SMARTCriteria
+  needsSMARTReview?: boolean
+  status?: GoalStatus
+  [key: string]: unknown
+}
 type MoodEntry = { mood: string; note: string }
 type JournalEntry = { id: string; text: string; gratitude: string; highlight: string; createdAt: string; updatedAt: string }
 type Preferences = {
@@ -651,6 +667,7 @@ function Dashboard({ userId, onSignOut }: { userId: string; onSignOut: () => Pro
   const [loadAttempt, setLoadAttempt] = useState(0)
   const [saveAttempt, setSaveAttempt] = useState(0)
   const [view, setView] = useState<View>('Overview')
+  const [mobileMoreOpen, setMobileMoreOpen] = useState(false)
   const [clock, setClock] = useState(INITIAL_CLOCK)
   const [year, setYear] = useState(INITIAL_CLOCK.year)
   const [checkIn, setCheckIn] = useState(false)
@@ -1405,11 +1422,17 @@ function Dashboard({ userId, onSignOut }: { userId: string; onSignOut: () => Pro
   const completion=Math.round(completedCount/taskKeys.length*100)
   const streak = calculateStreak(data.tasks, today)
   const visibleNav = nav.filter(([, label]) => label !== 'Period Tracker' || data.preferences.cycleTrackingEnabled)
-  const mobileNavLabels = ['Overview', 'Wellness', 'Workout', 'Food', 'Period Tracker', 'Settings']
+  const mobileNavLabels = ['Overview', 'Wellness', 'Workout', 'Food', 'Settings']
   const mobileNav = visibleNav.filter(([, label]) => mobileNavLabels.includes(label))
+  const mobileMoreNav = visibleNav.filter(([, label]) => !mobileNavLabels.includes(label))
 
-  const resetData=()=>{ setData(demoData()); setToast('Demo data restored') }
+  const resetData=()=>{
+    if (!window.confirm('Replace all saved Dayfolio records with the sample data? This cannot be undone.')) return
+    setData(demoData())
+    setToast('Demo data restored')
+  }
   const updatePreferences = (patch: Partial<Preferences>, persistImmediately = false) => {
+    if (patch.cycleTrackingEnabled === false && view === 'Period Tracker') setView('Settings')
     setData(current => ({ ...current, preferences: { ...current.preferences, ...patch } }))
     if (persistImmediately) {
       forceSave.current = true
@@ -1515,7 +1538,7 @@ function Dashboard({ userId, onSignOut }: { userId: string; onSignOut: () => Pro
     <main>
       <header className="topbar">
         <div className="mobile-brand"><Sparkles size={17}/> DAYFOLIO</div>
-        <div className="top-actions"><button className="icon-button"><Search size={18}/></button><button className="points-pill"><Flame size={16}/> {data.points} pts</button><button className="icon-button" aria-label="Sign out" onClick={()=>void handleSignOut()}><LogOut size={18}/></button></div>
+        <div className="top-actions"><button className="icon-button" aria-label="Open journal search" onClick={()=>setView('Daily Journal')}><Search size={18}/></button><button className="points-pill"><Flame size={16}/> {data.points} pts</button><button className="icon-button" aria-label="Sign out" onClick={()=>void handleSignOut()}><LogOut size={18}/></button></div>
       </header>
 
       <div className="page">
@@ -1564,36 +1587,46 @@ function Dashboard({ userId, onSignOut }: { userId: string; onSignOut: () => Pro
         {view==='Goals & Challenges' && <Goals data={data} setData={setData} today={today} openCreate={()=>setCreateGoal(true)}/>} 
         {view==='Daily Journal' && <Journal data={data} setData={setData} today={today} setToast={setToast}/>}
         {view==='My Achievements' && <Achievements data={data}/>} 
-        {view==='Growth Insights' && <Insights data={data}/>} 
+        {view==='Growth Insights' && <Insights data={data} setView={setView}/>}
         {view==='Settings' && <Settings data={data} updatePreferences={updatePreferences} resetData={resetData}/>}
       </div>
     </main>
 
-    <nav className="mobile-nav" style={{ gridTemplateColumns: `repeat(${mobileNav.length}, minmax(0, 1fr))` }}>{mobileNav.map(([Icon,label])=> <button key={label} className={view===label?'active':''} onClick={()=>setView(label)}><Icon size={20}/><span>{label === 'Period Tracker' ? 'Period' : label.split(' ')[0]}</span></button>)}</nav>
+    {mobileMoreOpen && <button type="button" className="mobile-more-backdrop" aria-label="Close more navigation" onClick={()=>setMobileMoreOpen(false)}/>}
+    {mobileMoreOpen && <nav className="mobile-more-menu" aria-label="More pages">{mobileMoreNav.map(([Icon,label])=><button type="button" key={label} className={view===label?'active':''} aria-current={view===label?'page':undefined} onClick={()=>{setView(label);setMobileMoreOpen(false)}}><Icon size={17}/><span>{label}</span></button>)}</nav>}
+    <nav className="mobile-nav" style={{ gridTemplateColumns: `repeat(6, minmax(0, 1fr))` }}>{mobileNav.map(([Icon,label])=> <button key={label} className={view===label?'active':''} aria-current={view===label?'page':undefined} onClick={()=>{setView(label);setMobileMoreOpen(false)}}><Icon size={20}/><span>{label.split(' ')[0]}</span></button>)}<button type="button" className={mobileMoreOpen||mobileMoreNav.some(([,label])=>label===view)?'active':''} aria-expanded={mobileMoreOpen} onClick={()=>setMobileMoreOpen(open=>!open)}><MoreHorizontal size={20}/><span>More</span></button></nav>
 
     <AnimatePresence>{checkIn && <motion.div className="modal-backdrop" initial={{opacity:0}} animate={{opacity:1}} exit={{opacity:0}} onMouseDown={()=>setCheckIn(false)}><motion.div className="modal checkin-modal" initial={{y:30,scale:.96}} animate={{y:0,scale:1}} exit={{y:20,scale:.96}} onMouseDown={e=>e.stopPropagation()}><button className="modal-close" onClick={()=>setCheckIn(false)}><X size={18}/></button><div className="modal-icon"><Sun size={24}/></div><h2>How are you feeling?</h2><p>{checkInDate===today?'Today':checkInDate} · Take a breath and check in with yourself.</p><div className="mood-options">{Object.entries(data.preferences.moodColors).map(([mood,color])=> <button key={mood} className={selectedMood===mood?'selected':''} onClick={()=>setSelectedMood(mood)}><span style={{background:color}}/><strong>{mood}</strong></button>)}</div><button className="primary-button" onClick={saveMood}>Save check-in <Check size={17}/></button></motion.div></motion.div>}</AnimatePresence>
 
     <AnimatePresence>{createTracker && <CreateTrackerModal close={()=>setCreateTracker(false)} add={(tracker: Tracker)=>{setData(d=>({...d,trackers:[...d.trackers,tracker]}));setCreateTracker(false);setToast('Tracker created')}}/>}</AnimatePresence>
-        <AnimatePresence>{createGoal && <CreateGoalModal close={()=>setCreateGoal(false)} add={(goal: Goal)=>{setData(d=>({...d,goals:[...d.goals,goal]}));setCreateGoal(false);setToast('Goal created')}}/>}</AnimatePresence>
+        <AnimatePresence>{createGoal && <CreateGoalModal close={()=>setCreateGoal(false)} existingIds={data.goals.map(goal=>goal.id)} today={today} add={(goal: Goal)=>{setData(d=>({...d,goals:[...d.goals,goal]}));setCreateGoal(false);setToast('Goal created')}}/>}</AnimatePresence>
     <AnimatePresence>{toast && <motion.div className="toast" initial={{y:20,opacity:0}} animate={{y:0,opacity:1}} exit={{y:20,opacity:0}}><Sparkles size={16}/>{toast}</motion.div>}</AnimatePresence>
   </div>
 }
 
 function Overview({data,greet,todayLabel,dayOfYear,completion,completedCount,today,todayMood,taskKeys,toggleTask,setView,streak}: any){
- const chart=recentLocalDates(today,7).reverse().map((date:string)=>{
-   const mood=data.moods[date]?.mood
-   const moodScore={Amazing:100,Happy:80,Neutral:60,Sad:35,Stressed:20}[mood as 'Amazing'|'Happy'|'Neutral'|'Sad'|'Stressed']
-   const activityCount=Object.entries(data.tasks).filter(([key,done])=>done&&key.startsWith(date+'-')&&!key.endsWith('-awarded')).length
-   return {d:new Date(date+'T12:00:00').toLocaleDateString('en-US',{weekday:'short'}),v:moodScore??(activityCount?activityCount*25:0)}
- })
- const taskMeta:any={water:['Drink water','8 glasses',Droplets],move:['Move your body','25 of 30 min',Footprints],study:['Study session','No entry yet',BookOpen],journal:['Write a journal','Private reflection',Heart]}
+ const chart=buildWeeklyTaskActivity(data.tasks,today,taskKeys)
+ const previousWeek=buildWeeklyTaskActivity(data.tasks,addLocalDays(today,-7),taskKeys)
+ const weeklyCompleted=chart.reduce((sum,day)=>sum+day.completed,0)
+ const previousCompleted=previousWeek.reduce((sum,day)=>sum+day.completed,0)
+ const hasPreviousRecords=previousWeek.some(day=>day.recorded)
+ const weeklyTrend=hasPreviousRecords?`${weeklyCompleted-previousCompleted>=0?'+':''}${weeklyCompleted-previousCompleted} vs last week`:'No previous-week records'
+ const goals=(data.goals as Goal[]).filter((goal:Goal)=>(goal.status??'active')==='active').slice(0,2).map((goal:Goal)=>({...goal,...calculateGoalProgress(goal.completed,goal.target)}))
+ const taskMeta:any={water:['Drink water',Droplets],move:['Move your body',Footprints],study:['Study session',BookOpen],journal:['Write a journal',Heart]}
+ const taskDetail=(id:string)=>{
+  if(id==='journal')return data.journals[today]?.text?'Reflection saved':'Private reflection'
+  const tracker=data.trackers.find((item:Tracker)=>item.id===id)
+  if(!tracker)return 'Daily practice'
+  const value=tracker.entries[today]
+  return value===undefined?`Target: ${tracker.target}`:`${value} of ${tracker.target} today`
+ }
  return <>
   <div className="welcome-row"><div><p className="eyebrow">{todayLabel} · DAY {dayOfYear}</p><h1>{greet}, {data.preferences.name} <span>☀️</span></h1><p>Here's a gentle look at your day.</p></div><div className="streak"><Flame size={20}/><div><strong>{streak} day streak</strong><small>Keep your rhythm</small></div></div></div>
   <div className="metric-grid"><Metric label="Daily completion" value={`${completion}%`} detail={`${completedCount} of ${taskKeys.length} activities`} icon={Check} color="sage"/><Metric label="Bloom points" value={data.points} detail="A little growth counts" icon={Sparkles} color="lavender"/><Metric label="Today's mood" value={todayMood || 'Not checked'} detail="Make a moment for yourself" icon={Sun} color="peach"/></div>
-  <div className="dashboard-grid"><section className="card today-card"><div className="card-heading"><div><p className="eyebrow">TODAY</p><h2>Your gentle plan</h2></div><button onClick={()=>setView('My Trackers')}>View all <ChevronRight size={15}/></button></div><div className="task-list">{taskKeys.map((id:string)=>{const [title,detail,Icon]=taskMeta[id];const done=data.tasks[today+'-'+id];return <button key={id} className={`task ${done?'done':''}`} onClick={()=>toggleTask(id)}><span className="task-check">{done?<Check size={16}/>:null}</span><div className="task-icon"><Icon size={17}/></div><div className="task-copy"><strong>{title}</strong><small>{detail}</small></div><MoreHorizontal size={17}/></button>})}</div></section>
-  <section className="card week-card"><div className="card-heading"><div><p className="eyebrow">ACTIVITY</p><h2>This week</h2></div><span className="trend">↗ 12%</span></div><div className="chart-wrap"><ResponsiveContainer width="100%" height="100%"><AreaChart data={chart}><defs><linearGradient id="activity" x1="0" y1="0" x2="0" y2="1"><stop offset="5%" stopColor="#829B83" stopOpacity={.28}/><stop offset="95%" stopColor="#829B83" stopOpacity={0}/></linearGradient></defs><CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#eeeae2"/><XAxis dataKey="d" axisLine={false} tickLine={false} tick={{fill:'#9a9a90',fontSize:12}}/><YAxis hide/><Tooltip/><Area type="monotone" dataKey="v" stroke="#829B83" strokeWidth={3} fill="url(#activity)"/></AreaChart></ResponsiveContainer></div></section>
+  <div className="dashboard-grid"><section className="card today-card"><div className="card-heading"><div><p className="eyebrow">TODAY</p><h2>Your gentle plan</h2></div><button onClick={()=>setView('My Trackers')}>View all <ChevronRight size={15}/></button></div><div className="task-list">{taskKeys.map((id:string)=>{const [title,Icon]=taskMeta[id];const done=data.tasks[today+'-'+id];return <button key={id} className={`task ${done?'done':''}`} onClick={()=>toggleTask(id)}><span className="task-check">{done?<Check size={16}/>:null}</span><div className="task-icon"><Icon size={17}/></div><div className="task-copy"><strong>{title}</strong><small>{taskDetail(id)}</small></div><MoreHorizontal size={17}/></button>})}</div></section>
+  <section className="card week-card"><div className="card-heading"><div><p className="eyebrow">RECORDED TASKS</p><h2>This week</h2></div><span className="trend">{weeklyTrend}</span></div><div className="chart-wrap"><ResponsiveContainer width="100%" height="100%"><AreaChart data={chart}><defs><linearGradient id="activity" x1="0" y1="0" x2="0" y2="1"><stop offset="5%" stopColor="#829B83" stopOpacity={.28}/><stop offset="95%" stopColor="#829B83" stopOpacity={0}/></linearGradient></defs><CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#eeeae2"/><XAxis dataKey="label" axisLine={false} tickLine={false} tick={{fill:'#9a9a90',fontSize:12}}/><YAxis domain={[0,Math.max(4,...chart.map(day=>day.completed))]} allowDecimals={false} hide/><Tooltip formatter={(value)=>[`${value} completed`,'Tasks']}/><Area type="monotone" dataKey="completed" stroke="#829B83" strokeWidth={3} fill="url(#activity)"/></AreaChart></ResponsiveContainer></div></section>
   <section className="card quote-card"><div className="quote-art">✦</div><p>“The secret of getting ahead is getting started.”</p><span>— Mark Twain</span></section>
-  <section className="card goals-card"><div className="card-heading"><div><p className="eyebrow">GOALS</p><h2>In bloom</h2></div><button onClick={()=>setView('Goals & Challenges')}>View all</button></div>{data.goals.slice(0,2).map((g:any,i:number)=><div className="goal-mini" key={g.id}><div className="goal-icon" style={{background:i?'#F5E7C6':'#DDE8DC'}}>{i?'📖':'🌿'}</div><div><strong>{g.title}</strong><div className="progress"><span style={{width:`${i?40:62}%`}}/></div></div><b>{i?40:62}%</b></div>)}</section></div>
+  <section className="card goals-card"><div className="card-heading"><div><p className="eyebrow">GOALS</p><h2>In bloom</h2></div><button onClick={()=>setView('Goals & Challenges')}>View all</button></div>{goals.length?goals.map((goal:Goal & {completedCount:number;percentage:number},index:number)=><div className="goal-mini" key={goal.id}><div className="goal-icon" style={{background:index?'#F5E7C6':'#DDE8DC'}}>{index?'📖':'🌿'}</div><div><strong>{goal.title}</strong><div className="progress"><span style={{width:`${goal.percentage}%`}}/></div></div><b>{goal.percentage}%</b></div>):<p className="empty-state">Your saved goals will appear here.</p>}</section></div>
   <WellnessSnapshot data={data} today={today} taskKeys={taskKeys} onNavigate={setView} showPeriodLink={data.preferences.cycleTrackingEnabled}/>
  </>
 }
@@ -1610,21 +1643,55 @@ function Trackers({data,setData,today,openCreate}:any){
  const update=(id:string,value:number)=>setData((d:AppData)=>({...d,trackers:d.trackers.map(t=>t.id===id?{...t,entries:{...t.entries,[today]:value}}:t)}))
  const remove=(id:string)=>setData((d:AppData)=>({...d,trackers:d.trackers.filter(t=>t.id!==id)}))
  const iconFor=(name:string)=>name==='sleep'?Moon:name==='move'?Footprints:name==='water'?Droplets:Heart
- return <><div className="section-heading"><div><p className="eyebrow">DAILY TRACKING</p><h1>My Trackers</h1><p>Notice the small patterns that shape your life.</p></div><button className="primary-button" onClick={openCreate}><Plus size={17}/> Create tracker</button></div><div className="tracker-grid">{data.trackers.map((t:Tracker)=>{const Icon=iconFor(t.icon);const value=t.entries[today]||0;const pct=Math.min(100,Math.round(value/t.target*100));return <div className="tracker-card card" key={t.id}><div className="tracker-top"><div className="tracker-icon" style={{background:t.color+'22',color:t.color}}><Icon size={21}/></div><div className="card-actions"><button onClick={()=>setEditing(t)} aria-label={`Edit ${t.name}`}><SlidersHorizontal size={15}/></button><button onClick={()=>remove(t.id)} aria-label="Delete tracker"><Trash2 size={15}/></button></div></div><p className="eyebrow">{t.category}</p><h2>{t.name}</h2><div className="tracker-value"><strong>{value}</strong><span>/ {t.target}</span></div><div className="progress"><span style={{width:pct+'%',background:t.color}}/></div><div className="stepper"><button onClick={()=>update(t.id,Math.max(0,value-1))}>−</button><span>{pct}% today</span><button onClick={()=>update(t.id,value+1)}>+</button></div></div>})}</div>{editing&&<CreateTrackerModal close={()=>setEditing(null)} initial={editing} add={(updated:Tracker)=>{setData((d:AppData)=>({...d,trackers:d.trackers.map(t=>t.id===updated.id?updated:t)}));setEditing(null)}}/>}</>
+ return <><div className="section-heading"><div><p className="eyebrow">DAILY TRACKING</p><h1>My Trackers</h1><p>Notice the small patterns that shape your life.</p></div><button className="primary-button" onClick={openCreate}><Plus size={17}/> Create tracker</button></div>{data.trackers.length===0?<section className="card tracker-empty-state"><span className="tracker-icon"><Heart size={22}/></span><h2>No trackers yet</h2><p>Create a tracker for a small daily practice. You can update it whenever it suits you.</p><button className="primary-button" onClick={openCreate}><Plus size={17}/> Create your first tracker</button></section>:<div className="tracker-grid">{data.trackers.map((t:Tracker)=>{const Icon=iconFor(t.icon);const value=t.entries[today]||0;const pct=Math.min(100,Math.round(value/t.target*100));return <div className="tracker-card card" key={t.id}><div className="tracker-top"><div className="tracker-icon" style={{background:t.color+'22',color:t.color}}><Icon size={21}/></div><div className="card-actions"><button onClick={()=>setEditing(t)} aria-label={`Edit ${t.name}`}><SlidersHorizontal size={15}/></button><button onClick={()=>remove(t.id)} aria-label="Delete tracker"><Trash2 size={15}/></button></div></div><p className="eyebrow">{t.category}</p><h2>{t.name}</h2><div className="tracker-value"><strong>{value}</strong><span>/ {t.target}</span></div><div className="progress"><span style={{width:pct+'%',background:t.color}}/></div><div className="stepper"><button onClick={()=>update(t.id,Math.max(0,value-1))}>−</button><span>{pct}% today</span><button onClick={()=>update(t.id,value+1)}>+</button></div></div>})}</div>}{editing&&<CreateTrackerModal close={()=>setEditing(null)} initial={editing} add={(updated:Tracker)=>{setData((d:AppData)=>({...d,trackers:d.trackers.map(t=>t.id===updated.id?updated:t)}));setEditing(null)}}/>}</>
 }
 
 function Goals({data,setData,today,openCreate}:any){
  const [editing,setEditing]=useState<Goal|null>(null)
- const toggle=(goalId:string,date=today)=>setData((d:AppData)=>{const goal=d.goals.find(g=>g.id===goalId);if(!goal)return d;const completed=!goal.completed[date];const pointsKey=`goal-${goalId}-${date}-awarded`;const already=d.tasks[pointsKey];return {...d,goals:d.goals.map(g=>g.id===goalId?{...g,completed:{...g.completed,[date]:completed}}:g),tasks:{...d.tasks,[pointsKey]:completed||already},points:completed&&!already?d.points+5:d.points}})
- const remove=(id:string)=>setData((d:AppData)=>({...d,goals:d.goals.filter(g=>g.id!==id)}))
- const completedCount=(g:Goal)=>Object.values(g.completed).filter(Boolean).length
- return <><div className="section-heading"><div><p className="eyebrow">GROW WITH INTENTION</p><h1>Goals & Challenges</h1><p>Small promises, kept with kindness.</p></div><button className="primary-button" onClick={openCreate}><Plus size={17}/> New goal</button></div><div className="goal-grid">{data.goals.map((g:Goal)=>{const count=completedCount(g);const pct=Math.min(100,Math.round(count/g.target*100));const goalDates=recentLocalDates(today,Math.min(g.target,14));return <div className="goal-card card" key={g.id}><div className="goal-card-top"><div className="goal-badge"><Target size={20}/></div><div className="card-actions"><button onClick={()=>setEditing(g)} aria-label={`Edit ${g.title}`}><SlidersHorizontal size={15}/></button><button onClick={()=>remove(g.id)} aria-label="Delete goal"><Trash2 size={15}/></button></div></div><p className="eyebrow">{g.category}</p><h2>{g.title}</h2><div className="goal-stat"><strong>{count}</strong><span>of {g.target} completed days</span></div><div className="progress"><span style={{width:`${pct}%`}}/></div><div className="challenge-dates">{goalDates.map((key:string)=> <button key={key} title={key} className={g.completed[key]?'goal-day done':'goal-day'} onClick={()=>toggle(g.id,key)}>{g.completed[key]?<Check size={12}/>:Number(key.slice(-2))}</button>)}</div><div className="goal-footer"><span>{pct}% complete</span><button className={g.completed[today]?'goal-done':'goal-open'} onClick={()=>toggle(g.id,today)}>{g.completed[today]?<><Check size={16}/> Complete</>:<><Plus size={16}/> Mark done</>}</button></div></div>})}</div>{editing&&<CreateGoalModal close={()=>setEditing(null)} initial={editing} add={(updated:Goal)=>{setData((d:AppData)=>({...d,goals:d.goals.map(g=>g.id===updated.id?updated:g)}));setEditing(null)}}/>}</>
+ const [filter,setFilter]=useState<'All'|'Active'|'Completed'|'Needs SMART Review'|'Archived'>('All')
+ const toggle=(goalId:string,date=today)=>setData((d:AppData)=>{const goal=d.goals.find(g=>g.id===goalId);if(!goal||(goal.status??'active')!=='active')return d;const completed=!goal.completed[date];const pointsKey=`goal-${goalId}-${date}-awarded`;const already=d.tasks[pointsKey];return {...d,goals:d.goals.map(g=>g.id===goalId?{...g,completed:{...g.completed,[date]:completed}}:g),tasks:{...d.tasks,[pointsKey]:completed||already},points:completed&&!already?d.points+5:d.points}})
+ const updateStatus=(id:string,status:GoalStatus)=>setData((d:AppData)=>({...d,goals:d.goals.map(goal=>goal.id===id?{...goal,status}:goal)}))
+ const remove=(goal:Goal)=>{if(!window.confirm(`Permanently delete "${goal.title}" and its saved completion dates?`))return;setData((d:AppData)=>({...d,goals:d.goals.filter(item=>item.id!==goal.id)}))}
+ const filters=['All','Active','Completed','Needs SMART Review','Archived'] as const
+ const goalDetails=(data.goals as Goal[]).map((goal:Goal)=>({goal,progress:calculateGoalProgress(goal.completed,goal.target),smart:calculateSMARTScore(goal.criteria,goal.end),status:goal.status??'active'}))
+ const visibleGoals=goalDetails.filter(({smart,status})=>{
+  if(filter==='All')return true
+  if(filter==='Needs SMART Review')return status!=='archived'&&smart.score<100
+  return status===filter.toLowerCase()
+ })
+ const goalDates=recentLocalDates(today,14)
+ return <>
+  <div className="section-heading"><div><p className="eyebrow">GROW WITH INTENTION</p><h1>GoalCraft</h1><p>Shape a clear goal, then track the days you show up.</p></div><button className="primary-button" onClick={openCreate}><Plus size={17}/> Create SMART goal</button></div>
+  <div className="goal-filters" role="group" aria-label="Filter goals">{filters.map(option=><button type="button" key={option} className={filter===option?'selected':''} aria-pressed={filter===option} onClick={()=>setFilter(option)}>{option}</button>)}</div>
+  {visibleGoals.length===0?<section className="card goal-empty-state"><span className="goal-badge"><Target size={20}/></span><h2>{data.goals.length===0?'Create your first SMART goal':'No goals in this filter'}</h2><p>{data.goals.length===0?'Use GoalCraft to define what matters, how you will measure it, and when you want to finish.':'Try another filter or create a new goal.'}</p>{data.goals.length===0&&<button className="primary-button" onClick={openCreate}><Plus size={17}/> Create SMART goal</button>}</section>:<div className="goal-grid">{visibleGoals.map(({goal,progress,smart,status})=><article className="goal-card card" key={goal.id}>
+   <div className="goal-card-top"><div className="goal-badge"><Target size={20}/></div><div className="goal-card-actions"><button type="button" onClick={()=>setEditing(goal)} aria-label={`Edit ${goal.title}`} title="Edit goal"><SlidersHorizontal size={15}/></button><button type="button" onClick={()=>updateStatus(goal.id,status==='archived'?'active':'archived')} aria-label={status==='archived'?`Restore ${goal.title}`:`Archive ${goal.title}`} title={status==='archived'?'Restore goal':'Archive goal'}>{status==='archived'?<RotateCcw size={15}/>:<Archive size={15}/>}</button><button type="button" onClick={()=>remove(goal)} aria-label={`Delete ${goal.title}`} title="Delete goal"><Trash2 size={15}/></button></div></div>
+   <div className="goal-title-row"><div><p className="eyebrow">{goal.category}</p><h2>{goal.title}</h2></div><span className={`goal-status ${status}`}>{status}</span></div>
+   {goal.description&&<p className="goal-description">{goal.description}</p>}
+   <div className="goal-meta-row"><span>Deadline</span><strong>{goal.end?formatLocalDate(goal.end):'Not set'}</strong></div>
+   <div className="goal-smart-score"><span>SMART score</span><strong>{smart.score}<small>/100</small></strong></div>
+   {smart.score<100&&<p className="goal-review-note">Needs SMART review · {smart.missing.map(item=>item.label).join(', ')}</p>}
+   <div className="goal-progress-copy"><span>{progress.completedCount} of {goal.target} saved completion days</span><strong>{progress.percentage}%</strong></div>
+   <div className="progress"><span style={{width:`${progress.percentage}%`}}/></div>
+  <div className="challenge-dates">{goalDates.slice(0,Math.min(Math.max(goal.target,0),14)).map((date:string)=><button type="button" key={date} title={date} disabled={status!=='active'} className={goal.completed[date]?'goal-day done':'goal-day'} onClick={()=>toggle(goal.id,date)}>{goal.completed[date]?<Check size={12}/>:Number(date.slice(-2))}</button>)}</div>
+  <div className="goal-footer"><button disabled={status!=='active'} className={goal.completed[today]?'goal-done':'goal-open'} onClick={()=>toggle(goal.id,today)}>{goal.completed[today]?<><Check size={16}/> Today complete</>:<><Plus size={16}/> Mark today done</>}</button><button className="goal-complete-action" type="button" disabled={status==='archived'} onClick={()=>updateStatus(goal.id,status==='completed'?'active':'completed')}>{status==='completed'?'Reopen goal':'Complete goal'}</button></div>
+  </article>)}</div>}
+  {editing&&<CreateGoalModal close={()=>setEditing(null)} initial={editing} existingIds={data.goals.map((goal:Goal)=>goal.id)} today={today} add={(updated:Goal)=>{setData((d:AppData)=>({...d,goals:d.goals.map(g=>g.id===updated.id?updated:g)}));setEditing(null)}}/>}
+ </>
 }
 
 function Journal({data,setData,today,setToast}:any){
  const [query,setQuery]=useState('')
  const [selectedDate,setSelectedDate]=useState(today)
- const [draft, setDraft]=useState<JournalEntry | null>(null)
+ const [draftsByDate,setDraftsByDate]=useState<Record<string,JournalEntry>>({})
+ const draft=draftsByDate[selectedDate]||null
+ const setDraft=(value:JournalEntry|null)=>{
+   setDraftsByDate(current=>{
+     if(value)return {...current,[selectedDate]:value}
+     const next={...current}
+     delete next[selectedDate]
+     return next
+   })
+ }
  const entry=draft || data.journals[selectedDate] || { id:'', text:'', gratitude:'', highlight:'', createdAt:'', updatedAt:'' }
  const update=(field:keyof JournalEntry,value:string)=>{
    const now=new Date().toISOString()
@@ -1640,20 +1707,27 @@ function Journal({data,setData,today,setToast}:any){
      const saved={...entry,id:entry.id || `journal-${crypto.randomUUID?.() || Date.now()}`,createdAt:entry.createdAt || now,updatedAt:now}
      return {...d,journals:{...d.journals,[selectedDate]:saved},tasks:{...d.tasks,[selectedDate+'-journal']:true,[key]:true},points:already?d.points:d.points+5}
    })
-   setDraft({id:'',text:'',gratitude:'',highlight:'',createdAt:'',updatedAt:''})
-   setSelectedDate(today)
+   setDraftsByDate(current=>{const next={...current};delete next[selectedDate];return next})
    setToast('Journal entry saved')
  }
  const remove=()=>{
    if (!data.journals[selectedDate]) return
    if (!window.confirm('Delete this journal entry? This cannot be undone.')) return
    setData((d:AppData)=>{const journals={...d.journals};delete journals[selectedDate];return {...d,journals}})
-   setDraft(null)
+  setDraftsByDate(current=>{const next={...current};delete next[selectedDate];return next})
    setSelectedDate(today)
    setToast('Journal entry deleted')
  }
  const dates=Object.keys(data.journals).filter(k=>JSON.stringify(data.journals[k]).toLowerCase().includes(query.toLowerCase())).sort((a,b)=>b.localeCompare(a))
- const createNew=()=>{setDraft({id:'',text:'',gratitude:'',highlight:'',createdAt:'',updatedAt:''});setSelectedDate(today)}
+ const createNew=()=>{
+   if(data.journals[today]){
+     setSelectedDate(today)
+     setToast("Today's saved entry is open. Edit it to make changes.")
+     return
+   }
+   setDraft({id:'',text:'',gratitude:'',highlight:'',createdAt:'',updatedAt:''})
+   setSelectedDate(today)
+ }
  return <><div className="section-heading"><div><p className="eyebrow">PRIVATE & PERSONAL</p><h1>Daily Journal</h1><p>{formatLocalDate(selectedDate)}</p></div><div className="journal-actions">{data.journals[selectedDate]&&<button className="secondary-button" onClick={remove}><Trash2 size={15}/> Delete</button>}<button className="secondary-button" onClick={createNew}><Plus size={15}/> New entry</button><button className="primary-button" disabled={!entry.text.trim()&&!entry.gratitude.trim()&&!entry.highlight.trim()} onClick={save}><Check size={17}/> Save entry</button></div></div><div className="journal-layout"><section className="card journal-editor"><div className="journal-label"><Lock size={14}/> Private entry</div><textarea aria-label="Journal text" value={entry.text||''} onChange={e=>update('text',e.target.value)} placeholder="Write freely... What is on your mind today?"/><div className="guided"><label><span>I'm grateful for</span><input aria-label="Gratitude" value={entry.gratitude||''} onChange={e=>update('gratitude',e.target.value)} placeholder="Three small things..."/></label><label><span>Today's highlight</span><input aria-label="Highlight" value={entry.highlight||''} onChange={e=>update('highlight',e.target.value)} placeholder="A moment worth remembering..."/></label></div></section><aside className="journal-aside"><div className="card prompt-card"><Sparkles size={18}/><p className="eyebrow">A GENTLE PROMPT</p><h3>What made you feel most yourself today?</h3><button onClick={()=>update('text',(entry.text?'':'')+'What made me feel most myself today was ')}>Use prompt</button></div><div className="card past-card"><div className="past-heading"><h3>Saved reflections</h3><Search size={14}/></div><input className="journal-search" aria-label="Search journal" value={query} onChange={e=>setQuery(e.target.value)} placeholder="Search entries"/> {dates.length?dates.map(k=><button key={k} onClick={()=>{setDraft(null);setSelectedDate(k)}}><CalendarDays size={15}/><span>{formatLocalDate(k)}<small>{data.journals[k]?.text?.slice(0,28)||data.journals[k]?.highlight?.slice(0,28)||'A quiet entry'}...</small></span></button>):<div className="empty-state">No journal entries yet. Write one above.</div>}</div></aside></div></>
 }
 
@@ -1663,22 +1737,25 @@ function Achievements({data}:any){
  return <><div className="section-heading"><div><p className="eyebrow">YOUR LITTLE WINS</p><h1>Achievements</h1><p>Growth deserves to be celebrated.</p></div><div className="points-big"><Sparkles size={18}/><strong>{data.points}</strong><span>Bloom Points</span></div></div><div className="badge-grid">{codes.map((code,index)=>{const item=achievementDefinitions[code as keyof typeof achievementDefinitions];const unlock=data.achievements?.[code];return <motion.div whileHover={{y:-4}} className={`badge-card card ${unlock?'earned':'locked'}`} key={code}><div className="badge-emoji">{icons[index]}</div><h3>{item.title}</h3><p>{item.description}</p>{unlock?<span className="earned-label"><Check size={13}/> Earned {new Date(unlock.earnedAt).toLocaleDateString()}</span>:<span className="locked-label"><Lock size={13}/> Keep growing</span>}</motion.div>})}</div></>
 }
 
-function Insights({data}:any){
+function Insights({data,setView}:{data:AppData;setView:(view:View)=>void}){
  const moodEntries=Object.values(data.moods) as MoodEntry[]
  const moodNames=['Amazing','Happy','Neutral','Sad','Stressed']
- const pie=moodNames.map(name=>({name,value:moodEntries.filter(m=>m.mood===name).length,color:data.preferences.moodColors[name]})).filter(x=>x.value>0)
+ const pie=moodNames.map(name=>({name,value:moodEntries.filter(m=>m.mood===name).length,color:data.preferences.moodColors[name]})).filter(item=>item.value>0)
  const total=moodEntries.length||1
- const dominant=[...pie].sort((a,b)=>b.value-a.value)[0]
- const goalCount=data.goals.reduce((sum:any,g:Goal)=>sum+Object.values(g.completed).filter(Boolean).length,0)
- const trackerCount=data.trackers.reduce((sum:number,t:Tracker)=>sum+Object.keys(t.entries).length,0)
- const calmValue=(pie.find(p=>p.name==='Neutral')?.value||0)+(pie.find(p=>p.name==='Happy')?.value||0)
- const amazingValue=pie.find(p=>p.name==='Amazing')?.value||0
- const neutralValue=pie.find(p=>p.name==='Neutral')?.value||0
- const radar=[{s:'Focus',v:trackerCount?Math.min(100,trackerCount*12):30},{s:'Calm',v:calmValue||30},{s:'Energy',v:Math.min(100,amazingValue*6||35)},{s:'Consistency',v:goalCount?Math.min(100,goalCount*8):25},{s:'Courage',v:Math.min(100,moodEntries.filter(m=>m.mood==='Amazing'||m.mood==='Happy').length*5)},{s:'Peace',v:Math.min(100,neutralValue*8||40)}]
- const happyCount=moodEntries.filter(m=>m.mood==='Amazing'||m.mood==='Happy').length
- const reflection=goalCount||trackerCount?`You have recorded ${goalCount} goal completions and ${trackerCount} tracker entries. ${dominant?`${dominant.name} is your most recorded mood.`:'Keep adding reflections to reveal patterns.'}`:'There are not enough records yet. Add a mood check-in or complete a tracker to begin.'
- return <><div className="section-heading"><div><p className="eyebrow">PATTERNS WITH KINDNESS</p><h1>Growth Insights</h1><p>Useful patterns, never judgments.</p></div></div><div className="insights-grid"><section className="card mood-insight"><div className="card-heading"><div><p className="eyebrow">MOOD</p><h2>Your emotional weather</h2></div></div><div className="pie-wrap"><ResponsiveContainer width="100%" height="100%"><PieChart><Pie data={pie.length?pie:[{name:'No data',value:1,color:'#E8E5DD'}]} innerRadius={58} outerRadius={82} dataKey="value" paddingAngle={3}>{(pie.length?pie:[{name:'No data',value:1,color:'#E8E5DD'}]).map(e=><Cell key={e.name} fill={e.color}/>)}</Pie></PieChart></ResponsiveContainer><div className="pie-center"><strong>{dominant?Math.round(dominant.value/total*100)+'%':'—'}</strong><span>{dominant?.name||'No data'}</span></div></div><div className="pie-legend">{pie.map(e=><span key={e.name}><i style={{background:e.color}}/> {e.name} <b>{Math.round(e.value/total*100)}%</b></span>)}</div></section><section className="card radar-card"><div className="card-heading"><div><p className="eyebrow">TEMPERAMENT</p><h2>Your balance</h2></div></div><div className="radar-wrap"><ResponsiveContainer width="100%" height="100%"><RadarChart data={radar}><PolarGrid stroke="#E7E4DA"/><PolarAngleAxis dataKey="s" tick={{fill:'#77796F',fontSize:11}}/><Radar dataKey="v" stroke={data.preferences.accent} fill={data.preferences.accent} fillOpacity={.25}/></RadarChart></ResponsiveContainer></div></section><section className="card insight-summary"><Sparkles size={20}/><p className="eyebrow">WEEKLY REFLECTION</p><h2>{happyCount>moodEntries.length/2?'Your recorded mood pattern feels hopeful.':'A little reflection can reveal useful patterns.'}</h2><p>{reflection}</p><button>View tracker records <ChevronRight size={15}/></button></section> </div></>
- }
+ const dominant=[...pie].sort((first,second)=>second.value-first.value)[0]
+ const goalCount=data.goals.reduce((sum:number,goal:Goal)=>sum+Object.values(goal.completed).filter(Boolean).length,0)
+ const trackerCount=data.trackers.reduce((sum:number,tracker:Tracker)=>sum+Object.keys(tracker.entries).length,0)
+ const journalCount=Object.values(data.journals).filter(entry=>entry.text.trim()||entry.gratitude.trim()||entry.highlight.trim()).length
+ const recordCounts=[
+  {label:'Mood check-ins',value:moodEntries.length},
+  {label:'Journal entries',value:journalCount},
+  {label:'Tracker entries',value:trackerCount},
+  {label:'Goal check-ins',value:goalCount},
+ ]
+ const pieData=pie.length?pie:[{name:'No records',value:1,color:'#E8E5DD'}]
+ const reflection=`${moodEntries.length} mood check-ins, ${journalCount} journal entries, ${trackerCount} tracker entries, and ${goalCount} goal completions are saved.`
+ return <><div className="section-heading"><div><p className="eyebrow">PATTERNS IN YOUR RECORDS</p><h1>Growth Insights</h1><p>Recorded activity only; no assessment scores are inferred.</p></div></div><div className="insights-grid"><section className="card mood-insight"><div className="card-heading"><div><p className="eyebrow">MOOD CHECK-INS</p><h2>Your recorded moods</h2></div></div><div className="pie-wrap"><ResponsiveContainer width="100%" height="100%"><PieChart><Pie data={pieData} innerRadius={58} outerRadius={82} dataKey="value" paddingAngle={3}>{pieData.map(item=><Cell key={item.name} fill={item.color}/>)}</Pie></PieChart></ResponsiveContainer><div className="pie-center"><strong>{dominant?Math.round(dominant.value/total*100)+'%':'—'}</strong><span>{dominant?.name||'No data'}</span></div></div><div className="pie-legend">{pie.map(item=><span key={item.name}><i style={{background:item.color}}/> {item.name} <b>{Math.round(item.value/total*100)}%</b></span>)}</div></section><section className="card radar-card"><div className="card-heading"><div><p className="eyebrow">SELF-ASSESSMENT</p><h2>Temperament profile</h2></div></div><div className="empty-state"><p>No self-assessment is recorded. Complete an assessment before temperament dimensions can be displayed. Assessment results are not available in this version.</p></div></section><section className="card insight-summary"><Sparkles size={20}/><p className="eyebrow">SAVED ACTIVITY</p><h2>{dominant?`${dominant.name} is your most recorded mood.`:'Your activity will appear here as you add records.'}</h2><p>{reflection}</p><div className="record-count-list">{recordCounts.map(record=><p key={record.label}><span>{record.label}</span><strong>{record.value}</strong></p>)}</div><button onClick={()=>setView('My Trackers')}>View trackers <ChevronRight size={15}/></button></section> </div></>
+}
 
  function Settings({
   data,
@@ -1705,6 +1782,93 @@ function Insights({data}:any){
 
 function CreateTrackerModal({close,add,initial}:any){const [name,setName]=useState(initial?.name||'');const [category,setCategory]=useState(initial?.category||'Lifestyle');const [color,setColor]=useState(initial?.color||'#829B83');const [target,setTarget]=useState(initial?.target||1);return <motion.div className="modal-backdrop" initial={{opacity:0}} animate={{opacity:1}} exit={{opacity:0}} onMouseDown={close}><motion.div className="modal form-modal" initial={{y:30}} animate={{y:0}} exit={{y:20}} onMouseDown={e=>e.stopPropagation()}><button className="modal-close" onClick={close}><X size={18}/></button><p className="eyebrow">{initial?'EDIT TRACKER':'NEW TRACKER'}</p><h2>{initial?'Update this tracker':'What would you like to notice?'}</h2><label>Tracker name<input value={name} onChange={e=>setName(e.target.value)} placeholder="e.g. Meditation"/></label><label>Category<select value={category} onChange={e=>setCategory(e.target.value)}><option>Lifestyle</option><option>Health</option><option>Learning</option><option>Food</option></select></label><label>Daily target<input type="number" min="1" value={target} onChange={e=>setTarget(Math.max(1,Number(e.target.value)||1))}/></label><label>Colour<div className="color-row">{['#829B83','#B9A5CC','#E8B9A7','#77A6B6','#F0DFA5'].map(c=><button key={c} type="button" style={{background:c}} className={color===c?'chosen':''} onClick={()=>setColor(c)}/>)}</div></label><button className="primary-button" disabled={!name.trim()} onClick={()=>add({id:initial?.id||'tracker-'+Date.now(),name:name.trim(),category,color,icon:initial?.icon||'heart',target,entries:initial?.entries||{}})}>{initial?'Save changes':'Create tracker'}</button></motion.div></motion.div>}
 
-function CreateGoalModal({close,add,initial}:any){const [title,setTitle]=useState(initial?.title||'');const [category,setCategory]=useState(initial?.category||'Lifestyle');const [target,setTarget]=useState(initial?.target||30);return <motion.div className="modal-backdrop" initial={{opacity:0}} animate={{opacity:1}} exit={{opacity:0}} onMouseDown={close}><motion.div className="modal form-modal" initial={{y:30}} animate={{y:0}} exit={{y:20}} onMouseDown={e=>e.stopPropagation()}><button className="modal-close" onClick={close}><X size={18}/></button><p className="eyebrow">{initial?'EDIT CHALLENGE':'NEW CHALLENGE'}</p><h2>{initial?'Refine your intention':'Make room for a new intention.'}</h2><label>Goal title<input value={title} onChange={e=>setTitle(e.target.value)} placeholder="e.g. Walk after work"/></label><label>Category<select value={category} onChange={e=>setCategory(e.target.value)}><option>Health</option><option>Learning</option><option>Lifestyle</option><option>Savings</option></select></label><label>Duration<select value={target} onChange={e=>setTarget(Number(e.target.value))}><option value={7}>7 days</option><option value={15}>15 days</option><option value={30}>30 days</option><option value={60}>60 days</option><option value={90}>90 days</option></select></label><button className="primary-button" disabled={!title.trim()} onClick={()=>add({id:initial?.id||'goal-'+Date.now(),title:title.trim(),category,target,end:'',points:initial?.points||target*3,completed:initial?.completed||{}})}>{initial?'Save changes':'Create goal'}</button></motion.div></motion.div>}
+const goalCategories=['Educational','Professional','Personal'] as const
+const smartQuestions:[keyof SMARTCriteria,string,string][]=[
+ ['specific','What exactly will you do?','Example: I will read one book about project leadership.'],
+ ['measurable','How will you measure success?','Example: I will finish 12 books and record each completed title.'],
+ ['achievable','Why is this realistic for you?','Example: I can set aside 20 minutes during my lunch break.'],
+ ['relevant','Why does this goal matter to you?','Example: Building this skill supports the role I want next.'],
+]
+
+function uniqueGoalId(existingIds:string[]):string{
+ let id=`goal-${globalThis.crypto?.randomUUID?.()??`${Date.now()}-${Math.random().toString(36).slice(2,9)}`}`
+ while(existingIds.includes(id))id=`goal-${Date.now()}-${Math.random().toString(36).slice(2,9)}`
+ return id
+}
+
+function CreateGoalModal({close,add,initial,existingIds,today}:{close:()=>void;add:(goal:Goal)=>void;initial?:Goal;existingIds:string[];today:string}){
+ const [step,setStep]=useState<1|2|3>(1)
+ const [title,setTitle]=useState(initial?.title??'')
+ const [description,setDescription]=useState(initial?.description??'')
+ const [category,setCategory]=useState(initial?.category??'Personal')
+ const [target,setTarget]=useState(initial?.target??30)
+ const [deadline,setDeadline]=useState(initial?.end??'')
+ const [criteria,setCriteria]=useState<SMARTCriteria>(()=>({
+  specific:initial?.criteria?.specific??'',
+  measurable:initial?.criteria?.measurable??'',
+  achievable:initial?.criteria?.achievable??'',
+  relevant:initial?.criteria?.relevant??'',
+  timeBound:initial?.criteria?.timeBound??'',
+ }))
+ const score=calculateSMARTScore(criteria,deadline)
+ const coachSuggestions=buildGoalCoachSuggestions(title,criteria,deadline,description)
+ const canSave=Boolean(title.trim())&&Number.isInteger(target)&&target>=1&&(Boolean(initial)||Boolean(deadline))
+ const existingCategoryIsLegacy=Boolean(initial?.category&&!goalCategories.includes(initial.category as typeof goalCategories[number]))
+ const deadlineRequired=!initial
+ const canContinue=Boolean(title.trim())&&Number.isInteger(target)&&target>0&&(!deadlineRequired||Boolean(deadline))
+ const changeDeadline=(value:string)=>{setDeadline(value);setCriteria(current=>({...current,timeBound:value}))}
+ const saveGoal=()=>{
+  if(!title.trim()||!Number.isInteger(target)||target<1||(!initial&&!deadline))return
+  const savedCriteria={...criteria,timeBound:deadline||criteria.timeBound}
+  const savedScore=calculateSMARTScore(savedCriteria,deadline)
+  add({
+   ...(initial??{}),
+   id:initial?.id??uniqueGoalId(existingIds),
+   title:title.trim(),
+   description:description.trim(),
+   category,
+   target,
+   end:deadline,
+   points:initial?.points??target*3,
+   completed:initial?.completed??{},
+   criteria:savedCriteria,
+   needsSMARTReview:savedScore.score<100,
+   status:initial?.status??'active',
+  })
+ }
+ const stepTitle=step===1?'Goal details':step===2?'SMART framework':'Review your goal'
+ return <motion.div className="modal-backdrop" initial={{opacity:0}} animate={{opacity:1}} exit={{opacity:0}} onMouseDown={close}>
+  <motion.div className="modal form-modal goalcraft-modal" initial={{y:24,opacity:0}} animate={{y:0,opacity:1}} exit={{y:16,opacity:0}} onMouseDown={event=>event.stopPropagation()}>
+   <button className="modal-close" aria-label="Close GoalCraft" onClick={close}><X size={18}/></button>
+   <p className="eyebrow">{initial?'EDIT GOAL':'GOALCRAFT · STEP '+step+' OF 3'}</p>
+   <div className="goalcraft-step-indicator" aria-label={`Step ${step} of 3`}>{[1,2,3].map(item=><span key={item} className={item<=step?'active':''}/>)}</div>
+   <h2>{stepTitle}</h2>
+   {step===1&&<div className="goalcraft-fields">
+    <label>Goal title<input autoFocus value={title} onChange={event=>setTitle(event.target.value)} placeholder="e.g. Complete a beginner Spanish course"/></label>
+    <label>Description <span className="optional-label">Optional</span><textarea rows={2} value={description} onChange={event=>setDescription(event.target.value)} placeholder="Add context that will help you stay focused."/></label>
+    <label>Category<select value={category} onChange={event=>setCategory(event.target.value)}>{goalCategories.map(option=><option key={option} value={option}>{option}</option>)}{existingCategoryIsLegacy&&<option value={initial?.category}>{initial?.category} · existing</option>}</select></label>
+    <label>Target completion date<input type="date" min={initial?undefined:today} value={deadline} onChange={event=>changeDeadline(event.target.value)}/><small className="goalcraft-help">Your selected deadline is also used for the Time-bound SMART criterion.</small></label>
+    <label>Tracking target<select value={target} onChange={event=>setTarget(Number(event.target.value))}>{initial&&![7,15,30,60,90].includes(initial.target)&&<option value={initial.target}>{initial.target} completed days · existing</option>}<option value={7}>7 completed days</option><option value={15}>15 completed days</option><option value={30}>30 completed days</option><option value={60}>60 completed days</option><option value={90}>90 completed days</option></select><small className="goalcraft-help">Progress continues to count saved completion dates only.</small></label>
+   </div>}
+   {step===2&&<div className="goalcraft-fields">
+    {smartQuestions.map(([key,label,example])=><label key={key}>{label}<textarea rows={2} value={criteria[key]} onChange={event=>setCriteria(current=>({...current,[key]:event.target.value}))} placeholder={example}/><small className="goalcraft-help">{example}</small></label>)}
+    <label>Time-bound · choose your deadline<input type="date" min={initial?undefined:today} value={deadline} onChange={event=>changeDeadline(event.target.value)}/><small className="goalcraft-help">A date selected by you earns the Time-bound points.</small></label>
+   </div>}
+   {step===3&&<div className="goalcraft-review">
+    <div className="goalcraft-review-heading"><div><p className="eyebrow">SMART SCORE</p><strong>{score.score}<small>/100</small></strong></div><span className={score.score===100?'goal-status completed':'goal-status active'}>{score.score===100?'Complete':'Needs review'}</span></div>
+    <p className="goalcraft-score-explanation">Each criterion is worth 20 points. Text criteria receive points when the answer has at least 3 words and 20 characters; Time-bound receives points when you choose a valid date. This is a completeness check, not an AI quality judgment.</p>
+    <div className="goalcraft-summary"><p><span>Goal</span><strong>{title.trim()||'Untitled goal'}</strong></p><p><span>Description</span><strong>{description.trim()||'Not provided'}</strong></p><p><span>Category</span><strong>{category}</strong></p><p><span>Deadline</span><strong>{deadline||'Not set'}</strong></p><p><span>Tracking target</span><strong>{target} completed days</strong></p></div>
+    <div className="goalcraft-criteria-list">{score.criteria.map(item=><div key={item.key}><span className={item.complete?'complete':''}>{item.complete?<Check size={14}/>:<span/>}</span><strong>{item.label}</strong><b>{item.complete?'20':'0'}/20</b></div>)}</div>
+    {score.missing.length>0&&<p className="goalcraft-review-note">Still to define: {score.missing.map(item=>item.label).join(', ')}. You can save now and revisit the missing criteria later.</p>}
+    {!initial&&!deadline&&<p className="goalcraft-review-note">Choose a target completion date before saving this new goal.</p>}
+    <section className="goalcraft-coach"><p className="eyebrow">GOAL COACH · RULE-BASED SUGGESTIONS</p><ul>{coachSuggestions.map(suggestion=><li key={suggestion}>{suggestion}</li>)}</ul></section>
+   </div>}
+   <div className="goalcraft-actions">
+    {step>1&&<button type="button" className="secondary-button" onClick={()=>setStep(current=>(current-1) as 1|2|3)}>Back</button>}
+    {step<3?<button type="button" className="primary-button" disabled={step===1&&!canContinue} onClick={()=>setStep(current=>(current+1) as 1|2|3)}>Continue <ChevronRight size={16}/></button>:<button type="button" className="primary-button" disabled={!canSave} onClick={saveGoal}>{initial?'Save changes':'Save goal'} <Check size={16}/></button>}
+   </div>
+  </motion.div>
+ </motion.div>
+}
 
 export default App
