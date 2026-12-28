@@ -2,7 +2,7 @@ export type EntityId = string
 export type ISODateTime = string
 export type LocalDate = string
 
-export type ThemeName = 'Ivory' | 'Sage' | 'Lavender' | 'Midnight'
+export type ThemeName = 'Ivory' | 'Lavender' | 'Midnight'
 export type TemperamentType = 'Fear' | 'Rage' | 'Courage' | 'Peace'
 
 export interface UserPreferences {

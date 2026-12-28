@@ -209,7 +209,7 @@ function importedTimestamp(value: unknown, fallback: string): string {
 function migratePreferences(value: unknown): UserPreferences {
   const legacy = asRecord(value) ?? {}
   const theme = legacy.theme
-  const validThemes = ['Ivory', 'Sage', 'Lavender', 'Midnight'] as const
+  const validThemes = ['Ivory', 'Lavender', 'Midnight'] as const
   const moodColors = asStringRecord(legacy.moodColors)
 
   return {

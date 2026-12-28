@@ -1,23 +1,185 @@
 import { useEffect, useRef, useState } from 'react'
+
+import type { Session } from '@supabase/supabase-js'
 import { motion, AnimatePresence } from 'framer-motion'
 import {
   LayoutDashboard, Grid3X3, SlidersHorizontal, Target, BookOpen, Trophy,
   TrendingUp, Settings as SettingsIcon, Plus, Check, ChevronLeft, ChevronRight, X,
   Flame, Sparkles, Sun, Droplets, Moon, Footprints, Heart, Search,
-  CalendarDays, MoreHorizontal, Trash2, RotateCcw, Lock
+  CalendarDays, MoreHorizontal, Trash2, RotateCcw, Lock, LogOut
 } from 'lucide-react'
 import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis, PieChart, Pie, Cell, RadarChart, PolarGrid, PolarAngleAxis, Radar } from 'recharts'
 import './dayfolio.css'
+import AuthScreen from './AuthScreen'
+import { supabase } from './services/supabase'
 import { daysInMonth, formatLocalDate, getCurrentClockSnapshot, isFutureDateInCurrentMonth, localDate, recentLocalDates } from './utils/dateHelpers'
 import { calculateStreak, toggleTaskCompletion } from './utils/calculations'
+import {
+  archiveUserRecoverySources,
+  archiveLegacyState,
+  claimLegacyState,
+  clearLegacyAppStateSources,
+  getLegacyStateOwner,
+  readLegacyAppStateSources,
+  readLegacyStateArchives,
+  readUserRecoverySources,
+  saveUserAppState,
+  type LegacyStateSources,
+} from './services/clientDatabase'
 
 type View = 'Overview' | 'Year in Pixels' | 'My Trackers' | 'Goals & Challenges' | 'Daily Journal' | 'My Achievements' | 'Growth Insights' | 'Settings'
 type Tracker = { id: string; name: string; category: string; color: string; icon: string; target: number; entries: Record<string, number> }
 type Goal = { id: string; title: string; category: string; target: number; end: string; completed: Record<string, boolean>; points: number }
 type MoodEntry = { mood: string; note: string }
-type JournalEntry = { text: string; gratitude: string; highlight: string }
-type Preferences = { name: string; theme: 'Ivory' | 'Sage' | 'Lavender' | 'Midnight'; accent: string; moodColors: Record<string, string> }
-type AppData = { trackers: Tracker[]; goals: Goal[]; moods: Record<string, MoodEntry>; journals: Record<string, JournalEntry>; points: number; tasks: Record<string, boolean>; preferences: Preferences }
+type JournalEntry = { id: string; text: string; gratitude: string; highlight: string; createdAt: string; updatedAt: string }
+type Preferences = { name: string; theme: 'Ivory' | 'Lavender' | 'Midnight'; accent: string; moodColors: Record<string, string> }
+type AchievementUnlock = { earnedAt: string }
+type AppData = { trackers: Tracker[]; goals: Goal[]; moods: Record<string, MoodEntry>; journals: Record<string, JournalEntry>; points: number; tasks: Record<string, boolean>; achievements: Record<string, AchievementUnlock>; preferences: Preferences }
+type PendingSourceChoice = {
+  sources: LegacyStateSources
+  labels: { indexedDb: string; localStorage: string }
+  purpose: 'migration' | 'recovery' | 'cloud-conflict'
+  legacySourcesToClear?: LegacyStateSources
+  cloudStateAfterChoice?: 'recovered' | 'recovery-ready'
+  additionalState?: AppData
+  followupSources?: LegacyStateSources
+  followupLabels?: { indexedDb: string; localStorage: string }
+  cloudChoiceStage?: boolean
+  cloudUpdatedAt?: string | null
+}
+
+const userSaveQueues = new Map<string, Promise<void>>()
+
+function enqueueUserSave<T>(userId: string, operation: () => Promise<T>): Promise<T> {
+  const previous = userSaveQueues.get(userId) ?? Promise.resolve()
+  const current = previous.catch(() => undefined).then(operation)
+  const queueTail = current.then(
+    () => undefined,
+    () => undefined,
+  )
+  userSaveQueues.set(userId, queueTail)
+  void queueTail.then(
+    () => { if (userSaveQueues.get(userId) === queueTail) userSaveQueues.delete(userId) },
+  )
+  return current
+}
+
+async function waitForUserSaves(userId: string): Promise<void> {
+  await userSaveQueues.get(userId)?.catch(() => undefined)
+}
+
+async function writeCloudState(userId: string, appData: AppData): Promise<void> {
+  const client = supabase
+  if (!client) throw new Error('Supabase is not configured. Your changes remain in the local recovery copy.')
+  const { error } = await client
+    .from('dayfolio_state')
+    .upsert(
+      { user_id: userId, app_data: appData, updated_at: new Date().toISOString() },
+      { onConflict: 'user_id' },
+    )
+  if (error) throw new Error(error.message)
+}
+
+async function createCloudStateIfAbsent(
+  userId: string,
+  appData: AppData,
+): Promise<{ state: AppData; inserted: boolean; updatedAt: string | null }> {
+  const client = supabase
+  if (!client) throw new Error('Supabase is not configured.')
+  const { data: insertedRow, error: insertError } = await client
+    .from('dayfolio_state')
+    .upsert(
+      { user_id: userId, app_data: appData, updated_at: new Date().toISOString() },
+      { onConflict: 'user_id', ignoreDuplicates: true },
+    )
+    .select('user_id')
+    .maybeSingle()
+  if (insertError) throw new Error(insertError.message)
+
+  const { data: row, error: loadError } = await client
+    .from('dayfolio_state')
+    .select('app_data,updated_at')
+    .eq('user_id', userId)
+    .maybeSingle()
+  if (loadError) throw new Error(loadError.message)
+  if (!row) throw new Error('Supabase did not confirm the saved Dayfolio row.')
+  return {
+    state: normalizeAppData(row.app_data),
+    inserted: insertedRow !== null,
+    updatedAt: typeof row.updated_at === 'string' ? row.updated_at : null,
+  }
+}
+
+async function replaceCloudStateIfUnchanged(
+  userId: string,
+  expectedState: AppData,
+  expectedUpdatedAt: string | null,
+  replacement: AppData,
+): Promise<{ replaced: boolean; state: AppData; updatedAt: string | null }> {
+  const client = supabase
+  if (!client) throw new Error('Supabase is not configured.')
+  const { data: current, error: loadError } = await client
+    .from('dayfolio_state')
+    .select('app_data,updated_at')
+    .eq('user_id', userId)
+    .maybeSingle()
+  if (loadError) throw new Error(loadError.message)
+
+  if (!current) {
+    const inserted = await createCloudStateIfAbsent(userId, replacement)
+    return { replaced: inserted.inserted, state: inserted.state, updatedAt: inserted.updatedAt }
+  }
+
+  const currentUpdatedAt = typeof current.updated_at === 'string' ? current.updated_at : null
+  if (
+    !expectedUpdatedAt
+    || currentUpdatedAt !== expectedUpdatedAt
+    || JSON.stringify(normalizeAppData(current.app_data)) !== JSON.stringify(expectedState)
+  ) {
+    return { replaced: false, state: normalizeAppData(current.app_data), updatedAt: currentUpdatedAt }
+  }
+
+  const nextUpdatedAt = new Date(Math.max(Date.now(), Date.parse(expectedUpdatedAt) + 1)).toISOString()
+  const { data: updated, error: updateError } = await client
+    .from('dayfolio_state')
+    .update({ app_data: replacement, updated_at: nextUpdatedAt })
+    .eq('user_id', userId)
+    .eq('updated_at', expectedUpdatedAt)
+    .select('app_data,updated_at')
+    .maybeSingle()
+  if (updateError) throw new Error(updateError.message)
+  if (updated) {
+    return {
+      replaced: true,
+      state: normalizeAppData(updated.app_data),
+      updatedAt: typeof updated.updated_at === 'string' ? updated.updated_at : nextUpdatedAt,
+    }
+  }
+
+  const { data: latest, error: latestError } = await client
+    .from('dayfolio_state')
+    .select('app_data,updated_at')
+    .eq('user_id', userId)
+    .maybeSingle()
+  if (latestError) throw new Error(latestError.message)
+  if (!latest) {
+    const inserted = await createCloudStateIfAbsent(userId, replacement)
+    return { replaced: inserted.inserted, state: inserted.state, updatedAt: inserted.updatedAt }
+  }
+  const latestUpdatedAt = typeof latest.updated_at === 'string' ? latest.updated_at : null
+  const latestState = normalizeAppData(latest.app_data)
+  if (
+    latestUpdatedAt === expectedUpdatedAt
+    && JSON.stringify(latestState) === JSON.stringify(expectedState)
+  ) {
+    throw new Error('Supabase did not confirm the conditional update. Cloud data was left unchanged.')
+  }
+  return {
+    replaced: false,
+    state: latestState,
+    updatedAt: latestUpdatedAt,
+  }
+}
 
 const nav = [
   [LayoutDashboard, 'Overview'], [Grid3X3, 'Year in Pixels'], [SlidersHorizontal, 'My Trackers'],
@@ -41,10 +203,11 @@ function demoData(): AppData {
   tasks[todayKey+'-water']=true; tasks[todayKey+'-move']=true
   return {
     points: 245,
+    achievements: {},
     preferences: { name: 'Parth', theme: 'Ivory', accent: '#829B83', moodColors: { ...moodColors } },
     moods,
     tasks,
-    journals: { [todayKey]: { text: 'Today felt calm and productive. I made space for the things that matter.', gratitude: 'A slow morning, good coffee, and a clear plan.', highlight: 'Completed a focused study session.' } },
+    journals: { [todayKey]: { id: `journal-${todayKey}`, text: 'Today felt calm and productive. I made space for the things that matter.', gratitude: 'A slow morning, good coffee, and a clear plan.', highlight: 'Completed a focused study session.', createdAt: new Date(todayKey).toISOString(), updatedAt: new Date(todayKey).toISOString() } },
     trackers: [
       { id:'water', name:'Water', category:'Health', color:'#77A6B6', icon:'droplet', target:8, entries:{} },
       { id:'sleep', name:'Sleep', category:'Health', color:'#B9A5CC', icon:'moon', target:8, entries:{ [todayKey]:7 } },
@@ -58,14 +221,321 @@ function demoData(): AppData {
   }
 }
 
-function App() {
-  const [data, setData] = useState<AppData>(() => {
-    try {
-      const saved = JSON.parse(localStorage.getItem('dayfolio-data') || 'null') as AppData | null
-      if (!saved) return demoData()
-      return { ...demoData(), ...saved, preferences: { ...demoData().preferences, ...(saved.preferences || {}) } }
-    } catch { return demoData() }
+function emptyAppData(): AppData {
+  return {
+    trackers: [],
+    goals: [],
+    moods: {},
+    journals: {},
+    points: 0,
+    tasks: {},
+    achievements: {},
+    preferences: { name: 'You', theme: 'Ivory', accent: '#829B83', moodColors: { ...moodColors } },
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function isTracker(value: unknown): value is Tracker {
+  return isRecord(value)
+    && typeof value.id === 'string'
+    && typeof value.name === 'string'
+    && typeof value.category === 'string'
+    && typeof value.color === 'string'
+    && typeof value.icon === 'string'
+    && typeof value.target === 'number'
+    && Number.isFinite(value.target)
+    && isRecord(value.entries)
+    && Object.values(value.entries).every(entry => typeof entry === 'number' && Number.isFinite(entry))
+}
+
+function isGoal(value: unknown): value is Goal {
+  return isRecord(value)
+    && typeof value.id === 'string'
+    && typeof value.title === 'string'
+    && typeof value.category === 'string'
+    && typeof value.target === 'number'
+    && Number.isFinite(value.target)
+    && typeof value.end === 'string'
+    && isRecord(value.completed)
+    && Object.values(value.completed).every(completed => typeof completed === 'boolean')
+    && typeof value.points === 'number'
+    && Number.isFinite(value.points)
+}
+
+function normalizeAppData(value: unknown): AppData {
+  if (!isRecord(value)) throw new Error('Stored Dayfolio data is not a valid object.')
+  const knownFields = ['trackers', 'goals', 'moods', 'journals', 'points', 'tasks', 'achievements', 'preferences']
+  if (!knownFields.some(field => field in value)) {
+    throw new Error('Stored Dayfolio data does not match the current dashboard format.')
+  }
+
+  const defaults = emptyAppData()
+  const preferences = isRecord(value.preferences) ? value.preferences : {}
+  const storedMoodColors = isRecord(preferences.moodColors) ? preferences.moodColors : {}
+  const moods = isRecord(value.moods) ? value.moods : {}
+  const journals = isRecord(value.journals) ? value.journals : {}
+  const tasks = isRecord(value.tasks) ? value.tasks : {}
+  const achievements = isRecord(value.achievements) ? value.achievements : {}
+
+  return {
+    trackers: Array.isArray(value.trackers) ? value.trackers.filter(isTracker) : [],
+    goals: Array.isArray(value.goals) ? value.goals.filter(isGoal) : [],
+    moods: Object.fromEntries(Object.entries(moods).filter(
+      (entry): entry is [string, MoodEntry] =>
+        isRecord(entry[1]) && typeof entry[1].mood === 'string' && typeof entry[1].note === 'string',
+    )),
+    journals: Object.fromEntries(Object.entries(journals).filter(
+      (entry): entry is [string, JournalEntry] =>
+        isRecord(entry[1])
+        && typeof entry[1].id === 'string'
+        && typeof entry[1].text === 'string'
+        && typeof entry[1].gratitude === 'string'
+        && typeof entry[1].highlight === 'string'
+        && typeof entry[1].createdAt === 'string'
+        && typeof entry[1].updatedAt === 'string',
+    )),
+    points: typeof value.points === 'number' && Number.isFinite(value.points) ? value.points : 0,
+    tasks: Object.fromEntries(Object.entries(tasks).filter(
+      (entry): entry is [string, boolean] => typeof entry[1] === 'boolean',
+    )),
+    achievements: Object.fromEntries(Object.entries(achievements).filter(
+      (entry): entry is [string, AchievementUnlock] =>
+        isRecord(entry[1]) && typeof entry[1].earnedAt === 'string',
+    )),
+    preferences: {
+      ...defaults.preferences,
+      ...(typeof preferences.name === 'string' ? { name: preferences.name } : {}),
+      ...(preferences.theme === 'Ivory' || preferences.theme === 'Lavender' || preferences.theme === 'Midnight'
+        ? { theme: preferences.theme }
+        : {}),
+      ...(typeof preferences.accent === 'string' ? { accent: preferences.accent } : {}),
+      moodColors: {
+        ...defaults.preferences.moodColors,
+        ...Object.fromEntries(Object.entries(storedMoodColors).filter(
+          (entry): entry is [string, string] => typeof entry[1] === 'string',
+        )),
+      },
+    },
+  }
+}
+
+function appDataFromRecoveryCopy(value: unknown): AppData | null {
+  if (value === null) return null
+  if (isRecord(value) && value.formatVersion === 1 && 'state' in value) {
+    return normalizeAppData(value.state)
+  }
+  return normalizeAppData(value)
+}
+
+function hasConflictingRecords(first: AppData, second: AppData): boolean {
+  const valuesConflict = <T,>(a: Record<string, T>, b: Record<string, T>) =>
+    Object.keys(a).some(key => key in b && JSON.stringify(a[key]) !== JSON.stringify(b[key]))
+  const recordsById = <T extends { id: string }>(records: T[]) =>
+    Object.fromEntries(records.map(record => [record.id, record]))
+  const preferenceValuesConflict =
+    first.preferences.name !== second.preferences.name
+    || first.preferences.theme !== second.preferences.theme
+    || first.preferences.accent !== second.preferences.accent
+    || valuesConflict(first.preferences.moodColors, second.preferences.moodColors)
+
+  return valuesConflict(recordsById(first.trackers), recordsById(second.trackers))
+    || valuesConflict(recordsById(first.goals), recordsById(second.goals))
+    || valuesConflict(first.moods, second.moods)
+    || valuesConflict(first.journals, second.journals)
+    || valuesConflict(first.tasks, second.tasks)
+    || valuesConflict(first.achievements, second.achievements)
+    || first.points !== second.points
+    || preferenceValuesConflict
+}
+
+function mergeAppDataSources(
+  sources: LegacyStateSources,
+  preferredSource: 'indexedDb' | 'localStorage',
+): AppData {
+  const indexedDbData = sources.indexedDb === null ? null : normalizeAppData(sources.indexedDb)
+  const localStorageData = sources.localStorage === null ? null : normalizeAppData(sources.localStorage)
+  if (!indexedDbData && !localStorageData) return emptyAppData()
+  if (!indexedDbData) return localStorageData!
+  if (!localStorageData) return indexedDbData
+
+  const preferred = preferredSource === 'indexedDb' ? indexedDbData : localStorageData
+  const secondary = preferredSource === 'indexedDb' ? localStorageData : indexedDbData
+  const mergeRecords = <T,>(first: Record<string, T>, second: Record<string, T>) => ({ ...second, ...first })
+  const mergeById = <T extends { id: string }>(
+    first: T[],
+    second: T[],
+    merge: (preferredEntry: T, secondaryEntry: T) => T,
+  ) => {
+    const records = new Map(second.map(record => [record.id, record]))
+    for (const record of first) {
+      const previous = records.get(record.id)
+      records.set(record.id, previous ? merge(record, previous) : record)
+    }
+    return [...records.values()]
+  }
+
+  return {
+    ...secondary,
+    ...preferred,
+    trackers: mergeById(preferred.trackers, secondary.trackers, (first, second) => ({
+      ...second, ...first, entries: mergeRecords(first.entries, second.entries),
+    })),
+    goals: mergeById(preferred.goals, secondary.goals, (first, second) => ({
+      ...second, ...first, completed: mergeRecords(first.completed, second.completed),
+    })),
+    moods: mergeRecords(preferred.moods, secondary.moods),
+    journals: mergeRecords(preferred.journals, secondary.journals),
+    tasks: mergeRecords(preferred.tasks, secondary.tasks),
+    achievements: mergeRecords(preferred.achievements, secondary.achievements),
+    points: preferred.points,
+    preferences: {
+      ...secondary.preferences,
+      ...preferred.preferences,
+      moodColors: mergeRecords(preferred.preferences.moodColors, secondary.preferences.moodColors),
+    },
+  }
+}
+
+function mergeRecoveryCopies(sources: LegacyStateSources): { data: AppData | null; conflicts?: LegacyStateSources } {
+  const indexedCopy = appDataFromRecoveryCopy(sources.indexedDb)
+  const localCopy = appDataFromRecoveryCopy(sources.localStorage)
+  if (!indexedCopy && !localCopy) return { data: null }
+  if (!indexedCopy) return { data: localCopy! }
+  if (!localCopy) return { data: indexedCopy }
+
+  if (hasConflictingRecords(indexedCopy, localCopy)) {
+    return { data: null, conflicts: { indexedDb: indexedCopy, localStorage: localCopy } }
+  }
+  return {
+    data: mergeAppDataSources(
+      { indexedDb: indexedCopy, localStorage: localCopy },
+      'indexedDb',
+    ),
+  }
+}
+
+function archiveRecoverySources(userId: string, sources: LegacyStateSources): void {
+  archiveUserRecoverySources(userId, {
+    indexedDb: sources.indexedDb,
+    localStorage: sources.localStorage,
   })
+}
+
+const achievementDefinitions = {
+  'first-entry': { title: 'First Entry', description: 'Complete your first emotional check-in' },
+  'three-days': { title: 'Getting Started', description: 'Use the application for 3 days' },
+  'seven-day-streak': { title: 'Seven-Day Streak', description: 'Maintain a 7-day activity streak' },
+  'consistency-14': { title: 'Consistency', description: 'Maintain a 14-day streak' },
+  'journal-5': { title: 'Journal Explorer', description: 'Save 5 journal entries' },
+  'journal-10': { title: 'Reflective Soul', description: 'Save 10 journal entries' },
+  'emotional-awareness': { title: 'Emotional Awareness', description: 'Complete 20 emotion check-ins' },
+  'growing-together': { title: 'Growing Together', description: 'Maintain a 30-day streak' },
+} as const
+
+function evaluateAchievements(data: AppData, today: string): Record<string, AchievementUnlock> {
+  const moodCount = Object.keys(data.moods).length
+  const journalCount = Object.keys(data.journals).filter(date => data.journals[date]?.text?.trim()).length
+  const streak = calculateStreak(data.tasks, today)
+  const existing = data.achievements || {}
+  const next = { ...existing }
+  const conditions: Record<string, boolean> = {
+    'first-entry': moodCount >= 1,
+    'three-days': streak >= 3,
+    'seven-day-streak': streak >= 7,
+    'consistency-14': streak >= 14,
+    'journal-5': journalCount >= 5,
+    'journal-10': journalCount >= 10,
+    'emotional-awareness': moodCount >= 20,
+    'growing-together': streak >= 30,
+  }
+  Object.entries(conditions).forEach(([code, satisfied]) => {
+    if (satisfied && !next[code]) next[code] = { earnedAt: new Date().toISOString() }
+  })
+  return next
+}
+
+function App() {
+  const [session, setSession] = useState<Session | null>(null)
+  const [authLoading, setAuthLoading] = useState(true)
+  const [authNotice, setAuthNotice] = useState('')
+
+  useEffect(() => {
+    const client = supabase
+    if (!client) {
+      setAuthLoading(false)
+      return
+    }
+
+    let active = true
+    const { data: { subscription } } = client.auth.onAuthStateChange((_event, nextSession) => {
+      if (!active) return
+      setSession(nextSession)
+      setAuthLoading(false)
+      if (nextSession) setAuthNotice('')
+    })
+
+    client.auth.getSession()
+      .then(({ data, error }) => {
+        if (!active) return
+        if (error) {
+          setAuthNotice(`Could not restore your session: ${error.message}`)
+          return
+        }
+        setSession(data.session)
+      })
+      .catch((error: unknown) => {
+        if (active) {
+          setAuthNotice(error instanceof Error ? error.message : 'Could not restore your session.')
+        }
+      })
+      .finally(() => {
+        if (active) setAuthLoading(false)
+      })
+
+    return () => {
+      active = false
+      subscription.unsubscribe()
+    }
+  }, [])
+
+  const signOut = async (): Promise<string | null> => {
+    const client = supabase
+    if (!client) return 'Supabase authentication is not configured.'
+
+    try {
+      const { error } = await client.auth.signOut()
+      if (error) return error.message
+      setAuthNotice('You have signed out.')
+      return null
+    } catch (error) {
+      return error instanceof Error ? error.message : 'Could not sign out.'
+    }
+  }
+
+  if (authLoading) {
+    return <main className="auth-screen"><div className="auth-card" role="status">Restoring your Dayfolio session…</div></main>
+  }
+  if (!session) {
+    return <AuthScreen configured={supabase !== null} notice={authNotice} />
+  }
+  return <Dashboard key={session.user.id} userId={session.user.id} onSignOut={signOut} />
+}
+
+function Dashboard({ userId, onSignOut }: { userId: string; onSignOut: () => Promise<string | null> }) {
+  const [data, setData] = useState<AppData>(emptyAppData)
+  const [dataLoaded, setDataLoaded] = useState(false)
+  const [cloudState, setCloudState] = useState<'loading' | 'confirmed' | 'recovered' | 'recovery-ready'>('loading')
+  const [pendingSourceChoice, setPendingSourceChoice] = useState<PendingSourceChoice | null>(null)
+  const [loadError, setLoadError] = useState('')
+  const [saveError, setSaveError] = useState('')
+  const [cleanupNeedsRetry, setCleanupNeedsRetry] = useState(false)
+  const [isSaving, setIsSaving] = useState(false)
+  const [isResolvingSource, setIsResolvingSource] = useState(false)
+  const [loadAttempt, setLoadAttempt] = useState(0)
+  const [saveAttempt, setSaveAttempt] = useState(0)
   const [view, setView] = useState<View>('Overview')
   const [clock, setClock] = useState(INITIAL_CLOCK)
   const [year, setYear] = useState(INITIAL_CLOCK.year)
@@ -77,8 +547,417 @@ function App() {
   const [checkInDate, setCheckInDate] = useState(INITIAL_CLOCK.today)
   const previousClockDate = useRef(INITIAL_CLOCK.today)
   const previousClockYear = useRef(INITIAL_CLOCK.year)
+  const lastPersistedData = useRef<string | null>(null)
+  const lastLocalData = useRef<string | null>(null)
+  const forceSave = useRef(false)
+  const isMounted = useRef(true)
+  const pendingSaveTimer = useRef<number | null>(null)
 
-  useEffect(() => localStorage.setItem('dayfolio-data', JSON.stringify(data)), [data])
+  useEffect(() => {
+    isMounted.current = true
+    return () => { isMounted.current = false }
+  }, [])
+
+  useEffect(() => {
+    let cancelled = false
+    const client = supabase
+    setDataLoaded(false)
+    setCloudState('loading')
+    setLoadError('')
+    setSaveError('')
+    setCleanupNeedsRetry(false)
+    setPendingSourceChoice(null)
+
+    const load = async () => {
+      let row: { app_data: unknown; updated_at?: unknown } | null = null
+      let cloudError = ''
+      if (!client) {
+        cloudError = 'Supabase is not configured. Configure the URL and publishable key, then reload.'
+      } else {
+        await waitForUserSaves(userId)
+        try {
+          const result = await client
+            .from('dayfolio_state')
+            .select('app_data,updated_at')
+            .eq('user_id', userId)
+            .maybeSingle()
+          if (result.error) cloudError = `Could not confirm your cloud data: ${result.error.message}`
+          else row = result.data
+        } catch (error) {
+          cloudError = `Could not confirm your cloud data: ${error instanceof Error ? error.message : 'the request failed.'}`
+        }
+      }
+
+      if (cloudError) {
+        const recoverySources = await readUserRecoverySources(userId)
+        const recovery = mergeRecoveryCopies(recoverySources)
+        if (recovery.conflicts) {
+          archiveRecoverySources(userId, recoverySources)
+          setPendingSourceChoice({
+            sources: recovery.conflicts,
+            labels: { indexedDb: 'IndexedDB recovery copy', localStorage: 'localStorage recovery copy' },
+            purpose: 'recovery',
+            cloudStateAfterChoice: 'recovered',
+          })
+          setLoadError(recoverySources.readErrors.length
+            ? `${cloudError} Recovery copies were only partially readable: ${recoverySources.readErrors.join('; ')}`
+            : cloudError)
+          return
+        }
+        if (!recovery.data) {
+          const recoveryError = recoverySources.readErrors.length
+            ? ` Recovery storage errors: ${recoverySources.readErrors.join('; ')}.`
+            : ' No account-scoped recovery copy was available.'
+          throw new Error(`${cloudError}${recoveryError}`)
+        }
+        const recoveredSnapshot = JSON.stringify(recovery.data)
+        lastLocalData.current = recoveredSnapshot
+        setData(recovery.data)
+        setCloudState('recovered')
+        setDataLoaded(true)
+        const partialWarning = recoverySources.readErrors.length
+          ? ` Some local storage was unreadable: ${recoverySources.readErrors.join('; ')}.`
+          : ''
+        setLoadError(`${cloudError}${partialWarning} Showing your local recovery copy; it is not confirmed in Supabase.`)
+        return
+      }
+
+      if (row) {
+        const remoteState = normalizeAppData(row.app_data)
+        try {
+          const owner = await getLegacyStateOwner()
+          if (owner === userId) {
+            const currentLegacySources = await readLegacyAppStateSources()
+            const hasLegacyData = currentLegacySources.indexedDb !== null || currentLegacySources.localStorage !== null
+            if (hasLegacyData) {
+              const archive = readLegacyStateArchives(userId).find(candidate =>
+                (currentLegacySources.indexedDb === null
+                  || JSON.stringify(candidate.sources.indexedDb) === JSON.stringify(currentLegacySources.indexedDb))
+                && (currentLegacySources.localStorage === null
+                  || JSON.stringify(candidate.sources.localStorage) === JSON.stringify(currentLegacySources.localStorage)))
+              if (!archive) {
+                throw new Error('Legacy local data differs from its archived migration copy; it was retained.')
+              }
+              await clearLegacyAppStateSources(archive.sources)
+            }
+          }
+        } catch (cleanupError) {
+          setCleanupNeedsRetry(true)
+          setSaveError(cleanupError instanceof Error
+            ? cleanupError.message
+            : 'Legacy local data could not be safely cleaned up and was retained.')
+        }
+        if (cancelled) return
+        let recoverySources: Awaited<ReturnType<typeof readUserRecoverySources>> | null = null
+        try {
+          recoverySources = await readUserRecoverySources(userId)
+        } catch (recoveryError) {
+          setSaveError(recoveryError instanceof Error
+            ? `Cloud data loaded, but local recovery copies could not be checked: ${recoveryError.message}`
+            : 'Cloud data loaded, but local recovery copies could not be checked.')
+        }
+        if (recoverySources && recoverySources.readErrors.length) {
+          setSaveError(`Cloud data loaded. A local recovery copy could not be fully checked: ${recoverySources.readErrors.join('; ')}. It was not applied.`)
+        } else if (recoverySources) {
+          const recovery = mergeRecoveryCopies(recoverySources)
+          const updatedAt = typeof row.updated_at === 'string' ? row.updated_at : null
+          if (recovery.conflicts) {
+            archiveRecoverySources(userId, recoverySources)
+            setPendingSourceChoice({
+              sources: recovery.conflicts,
+              labels: { indexedDb: 'IndexedDB recovery copy', localStorage: 'localStorage recovery copy' },
+              purpose: 'cloud-conflict',
+              additionalState: remoteState,
+              cloudUpdatedAt: updatedAt,
+            })
+            setLoadError('')
+            return
+          }
+          if (recovery.data && JSON.stringify(recovery.data) !== JSON.stringify(remoteState)) {
+            archiveRecoverySources(userId, recoverySources)
+            setPendingSourceChoice({
+              sources: { indexedDb: remoteState, localStorage: recovery.data },
+              labels: { indexedDb: 'Confirmed Supabase data', localStorage: 'Local recovery copy (not synced)' },
+              purpose: 'cloud-conflict',
+              cloudChoiceStage: true,
+              cloudUpdatedAt: updatedAt,
+            })
+            setLoadError('')
+            return
+          }
+        }
+        if (cancelled) return
+        const serializedRemote = JSON.stringify(remoteState)
+        lastPersistedData.current = serializedRemote
+        lastLocalData.current = serializedRemote
+        setData(remoteState)
+        setCloudState('confirmed')
+        setDataLoaded(true)
+        return
+      }
+
+      const recoverySources = await readUserRecoverySources(userId)
+      const recovery = mergeRecoveryCopies(recoverySources)
+      let sources: LegacyStateSources
+      let owner: string | null
+      try {
+        sources = await readLegacyAppStateSources()
+        owner = await getLegacyStateOwner()
+      } catch (error) {
+        const legacyError = error instanceof Error ? error.message : 'Legacy browser storage could not be inspected.'
+        if (recovery.conflicts) {
+          archiveRecoverySources(userId, recoverySources)
+          setPendingSourceChoice({
+            sources: recovery.conflicts,
+            labels: { indexedDb: 'IndexedDB recovery copy', localStorage: 'localStorage recovery copy' },
+            purpose: 'recovery',
+            cloudStateAfterChoice: 'recovered',
+          })
+          setLoadError(`Supabase has no row, but ${legacyError} No local recovery copy will be synced until all local sources can be checked.`)
+          return
+        }
+        if (recovery.data) {
+          if (recoverySources.readErrors.length) {
+            const serializedRecovery = JSON.stringify(recovery.data)
+            lastLocalData.current = serializedRecovery
+            setData(recovery.data)
+            setCloudState('recovered')
+            setDataLoaded(true)
+            setLoadError(`Some recovery storage was unreadable: ${recoverySources.readErrors.join('; ')}. Cloud saves are paused until both local copies can be checked.`)
+            return
+          }
+          const serializedRecovery = JSON.stringify(recovery.data)
+          lastLocalData.current = serializedRecovery
+          setData(recovery.data)
+          setCloudState('recovered')
+          setDataLoaded(true)
+          setLoadError(`Supabase has no row, but ${legacyError} Showing your account recovery copy; cloud saves are paused.`)
+          return
+        }
+        throw new Error(`Supabase has no row, and ${legacyError} No account recovery copy was available.`)
+      }
+      const mayClaimLegacyState = owner === null || owner === userId
+      const hasLegacyState = sources.indexedDb !== null || sources.localStorage !== null
+
+      if (recoverySources.readErrors.length) {
+        const warning = `Recovery storage was only partially readable: ${recoverySources.readErrors.join('; ')}.`
+        if (recovery.conflicts) {
+          archiveRecoverySources(userId, recoverySources)
+          setPendingSourceChoice({
+            sources: recovery.conflicts,
+            labels: { indexedDb: 'IndexedDB recovery copy', localStorage: 'localStorage recovery copy' },
+            purpose: 'recovery',
+            cloudStateAfterChoice: 'recovered',
+          })
+          setLoadError(`${warning} Legacy data was retained and will not be synced until all recovery copies can be checked.`)
+          return
+        }
+        if (recovery.data) {
+          const serializedRecovery = JSON.stringify(recovery.data)
+          lastLocalData.current = serializedRecovery
+          setData(recovery.data)
+          setCloudState('recovered')
+          setDataLoaded(true)
+          setLoadError(`${warning} Legacy data was retained; cloud saves are paused until both recovery copies can be checked.`)
+          return
+        }
+        throw new Error(`${warning} No readable account recovery copy was available. Existing data was not changed.`)
+      }
+
+      if (mayClaimLegacyState && hasLegacyState) {
+        if (owner === null) await claimLegacyState(userId)
+        archiveLegacyState(userId, sources)
+
+        const legacyHasConflicts = sources.indexedDb !== null
+          && sources.localStorage !== null
+          && hasConflictingRecords(normalizeAppData(sources.indexedDb), normalizeAppData(sources.localStorage))
+        if (legacyHasConflicts) {
+          if (recovery.conflicts) {
+            archiveRecoverySources(userId, recoverySources)
+            setPendingSourceChoice({
+              sources,
+              labels: { indexedDb: 'IndexedDB copy', localStorage: 'localStorage copy' },
+              purpose: 'migration',
+              legacySourcesToClear: sources,
+              followupSources: recovery.conflicts,
+              followupLabels: { indexedDb: 'IndexedDB recovery copy', localStorage: 'localStorage recovery copy' },
+            })
+            return
+          }
+          setPendingSourceChoice({
+            sources,
+            labels: { indexedDb: 'IndexedDB copy', localStorage: 'localStorage copy' },
+            purpose: 'migration',
+            legacySourcesToClear: sources,
+            additionalState: recovery.data ?? undefined,
+          })
+          return
+        }
+
+        let initialState = hasLegacyState ? mergeAppDataSources(sources, 'indexedDb') : emptyAppData()
+        if (recovery.conflicts) {
+          archiveRecoverySources(userId, recoverySources)
+          setPendingSourceChoice({
+            sources: recovery.conflicts,
+            labels: { indexedDb: 'IndexedDB recovery copy', localStorage: 'localStorage recovery copy' },
+            purpose: 'migration',
+            legacySourcesToClear: sources,
+            additionalState: initialState,
+          })
+          return
+        }
+        if (recovery.data) {
+          if (hasConflictingRecords(initialState, recovery.data)) {
+            setPendingSourceChoice({
+              sources: { indexedDb: initialState, localStorage: recovery.data },
+              labels: { indexedDb: 'Original local data', localStorage: 'Account recovery copy' },
+              purpose: 'migration',
+              legacySourcesToClear: sources,
+            })
+            return
+          }
+          initialState = mergeAppDataSources(
+            { indexedDb: initialState, localStorage: recovery.data },
+            'indexedDb',
+          )
+        }
+
+        if (cancelled) return
+        const migrationResult = await enqueueUserSave(
+          userId,
+          () => cancelled
+            ? Promise.reject(new Error('The account changed before local migration was sent.'))
+            : createCloudStateIfAbsent(userId, initialState),
+        )
+        if (migrationResult.inserted) {
+          try {
+            await clearLegacyAppStateSources(sources)
+          } catch (cleanupError) {
+            setCleanupNeedsRetry(true)
+            setSaveError(cleanupError instanceof Error ? cleanupError.message : 'Legacy data was retained because cleanup could not be verified.')
+          }
+        } else {
+          setCleanupNeedsRetry(true)
+          setSaveError('A cloud row already existed, so it was kept unchanged. Your local migration copy remains archived and was not cleared.')
+        }
+        if (cancelled) return
+        initialState = migrationResult.state
+        const serializedInitial = JSON.stringify(initialState)
+        lastPersistedData.current = serializedInitial
+        lastLocalData.current = serializedInitial
+        setData(initialState)
+        setCloudState('confirmed')
+        setDataLoaded(true)
+        return
+      }
+
+      if (cancelled) return
+      if (recovery.conflicts) {
+        archiveRecoverySources(userId, recoverySources)
+        setPendingSourceChoice({
+          sources: recovery.conflicts,
+          labels: { indexedDb: 'IndexedDB recovery copy', localStorage: 'localStorage recovery copy' },
+          purpose: 'recovery',
+          cloudStateAfterChoice: 'recovery-ready',
+        })
+        return
+      }
+      if (recovery.data) {
+        const serializedRecovery = JSON.stringify(recovery.data)
+        lastLocalData.current = serializedRecovery
+        setData(recovery.data)
+        setCloudState('recovery-ready')
+        setDataLoaded(true)
+        setLoadError('Supabase confirmed that no row exists. Your account recovery copy has not been uploaded.')
+        return
+      }
+      if (hasLegacyState && !mayClaimLegacyState) {
+        throw new Error('Legacy data belongs to a different account. It was retained and was not imported.')
+      }
+      const initialState = emptyAppData()
+      const serializedInitial = JSON.stringify(initialState)
+      lastPersistedData.current = serializedInitial
+      lastLocalData.current = serializedInitial
+      setData(initialState)
+      setCloudState('confirmed')
+      setDataLoaded(true)
+    }
+
+    load().catch((error: unknown) => {
+      if (!cancelled) {
+        setLoadError(error instanceof Error ? error.message : 'Dayfolio data could not be loaded.')
+      }
+    })
+    return () => { cancelled = true }
+  }, [userId, loadAttempt])
+
+  useEffect(() => {
+    if (!dataLoaded || cloudState === 'loading') return
+    const snapshot = data
+    const serialized = JSON.stringify(snapshot)
+    const shouldForceSave = forceSave.current
+    const isRecovery = cloudState === 'recovered' || cloudState === 'recovery-ready'
+    const lastSavedSnapshot = isRecovery ? lastLocalData.current : lastPersistedData.current
+    if (serialized === lastSavedSnapshot && !shouldForceSave) return
+    forceSave.current = false
+
+    let cancelled = false
+    const timeout = window.setTimeout(() => {
+      pendingSaveTimer.current = null
+      void enqueueUserSave(userId, async () => {
+        if (cancelled) return
+        setIsSaving(true)
+        let localCopyError = ''
+        try {
+          if (isRecovery) {
+            await saveUserAppState(userId, snapshot)
+            if (cancelled) return
+            lastLocalData.current = serialized
+            setSaveError('')
+            return
+          }
+
+          try {
+            await saveUserAppState(userId, snapshot)
+          } catch (error) {
+            localCopyError = error instanceof Error ? error.message : 'The local recovery copy could not be saved.'
+          }
+          if (cancelled) return
+          await writeCloudState(userId, snapshot)
+          if (cancelled) return
+          lastPersistedData.current = serialized
+          lastLocalData.current = serialized
+          setSaveError(localCopyError ? `Cloud data was saved, but ${localCopyError}` : '')
+        } catch (error) {
+          if (!cancelled) {
+            const message = error instanceof Error ? error.message : 'Your changes could not be saved.'
+            setSaveError(localCopyError ? `${message} The local recovery copy also failed: ${localCopyError}` : message)
+          }
+        } finally {
+          if (!cancelled) setIsSaving(false)
+        }
+      })
+    }, 400)
+
+    return () => {
+      cancelled = true
+      window.clearTimeout(timeout)
+      if (pendingSaveTimer.current === timeout) pendingSaveTimer.current = null
+    }
+    pendingSaveTimer.current = timeout
+  }, [cloudState, data, dataLoaded, saveAttempt, userId])
+  useEffect(() => {
+    setData(current => {
+      const achievements = evaluateAchievements(current, clock.today)
+      if (Object.keys(achievements).length === Object.keys(current.achievements || {}).length) return current
+      const newCode = Object.keys(achievements).find(code => !current.achievements?.[code])
+      if (newCode) {
+        const definition = achievementDefinitions[newCode as keyof typeof achievementDefinitions]
+        window.setTimeout(() => setToast(`Achievement unlocked: ${definition.title}`), 0)
+      }
+      return { ...current, achievements }
+    })
+  }, [data.moods, data.journals, data.tasks, data.goals, clock.today])
   useEffect(() => {
     const refreshClock = () => setClock(getCurrentClockSnapshot())
     const refreshWhenVisible = () => {
@@ -111,6 +990,273 @@ function App() {
     document.documentElement.style.setProperty('--sage', data.preferences.accent)
   }, [data.preferences])
   useEffect(() => { if (!toast) return; const t=setTimeout(()=>setToast(''),2400); return()=>clearTimeout(t) }, [toast])
+
+  const resolveSourceChoice = async (preferredSource: 'indexedDb' | 'localStorage') => {
+    const pending = pendingSourceChoice
+    if (!pending || isResolvingSource) return
+    setIsResolvingSource(true)
+    setSaveError('')
+    try {
+      let selectedState = mergeAppDataSources(pending.sources, preferredSource)
+      if (pending.purpose === 'cloud-conflict' && pending.additionalState) {
+        setPendingSourceChoice({
+          sources: { indexedDb: pending.additionalState, localStorage: selectedState },
+          labels: { indexedDb: 'Confirmed Supabase data', localStorage: 'Local recovery copy (not synced)' },
+          purpose: 'cloud-conflict',
+          cloudChoiceStage: true,
+          cloudUpdatedAt: pending.cloudUpdatedAt,
+        })
+        return
+      }
+
+      if (pending.purpose === 'cloud-conflict' && pending.cloudChoiceStage) {
+        const cloudState = normalizeAppData(pending.sources.indexedDb)
+        const recoveryState = normalizeAppData(pending.sources.localStorage)
+        archiveRecoverySources(userId, pending.sources)
+
+        if (preferredSource === 'indexedDb') {
+          try {
+            await enqueueUserSave(userId, () => saveUserAppState(userId, cloudState))
+            lastLocalData.current = JSON.stringify(cloudState)
+          } catch (error) {
+            setSaveError(`Cloud data was kept. ${error instanceof Error ? error.message : 'The recovery copy could not be refreshed.'}`)
+          }
+          const serializedCloud = JSON.stringify(cloudState)
+          lastPersistedData.current = serializedCloud
+          setData(cloudState)
+          setCloudState('confirmed')
+          setLoadError('Cloud data was kept. The differing local recovery copy was archived and not applied.')
+          setDataLoaded(true)
+          setPendingSourceChoice(null)
+          return
+        }
+
+        const result = await enqueueUserSave(
+          userId,
+          () => replaceCloudStateIfUnchanged(userId, cloudState, pending.cloudUpdatedAt ?? null, recoveryState),
+        )
+        if (result.replaced) {
+          try {
+            await enqueueUserSave(userId, () => saveUserAppState(userId, result.state))
+            lastLocalData.current = JSON.stringify(result.state)
+          } catch (error) {
+            setSaveError(`Recovery data reached Supabase, but ${error instanceof Error ? error.message : 'its local copy could not be refreshed.'}`)
+          }
+          lastPersistedData.current = JSON.stringify(result.state)
+          setData(result.state)
+          setCloudState('confirmed')
+          setLoadError('The selected recovery copy replaced the cloud data after your confirmation.')
+        } else {
+          lastPersistedData.current = JSON.stringify(result.state)
+          setData(result.state)
+          setCloudState('confirmed')
+          setLoadError('Cloud data changed during review. It was kept; the local recovery copy remains archived and was not applied.')
+        }
+        setDataLoaded(true)
+        setPendingSourceChoice(null)
+        return
+      }
+
+      if (pending.followupSources && pending.followupLabels) {
+        setPendingSourceChoice({
+          sources: pending.followupSources,
+          labels: pending.followupLabels,
+          purpose: 'migration',
+          legacySourcesToClear: pending.legacySourcesToClear,
+          additionalState: selectedState,
+        })
+        return
+      }
+      if (pending.additionalState) {
+        if (hasConflictingRecords(selectedState, pending.additionalState)) {
+          setPendingSourceChoice({
+            sources: { indexedDb: selectedState, localStorage: pending.additionalState },
+            labels: { indexedDb: 'Selected local source', localStorage: 'Account recovery copy' },
+            purpose: pending.purpose,
+            legacySourcesToClear: pending.legacySourcesToClear,
+            cloudStateAfterChoice: pending.cloudStateAfterChoice,
+          })
+          return
+        }
+        selectedState = mergeAppDataSources(
+          { indexedDb: selectedState, localStorage: pending.additionalState },
+          'indexedDb',
+        )
+      }
+
+      if (pending.purpose === 'recovery') {
+        archiveUserRecoverySources(userId, pending.sources)
+        const serializedRecovery = JSON.stringify(selectedState)
+        lastLocalData.current = serializedRecovery
+        setData(selectedState)
+        setCloudState(pending.cloudStateAfterChoice ?? 'recovered')
+        setDataLoaded(true)
+        setPendingSourceChoice(null)
+        return
+      }
+
+      if (!supabase) throw new Error('Supabase is not configured; both local sources remain preserved.')
+      const migrationResult = await enqueueUserSave(
+        userId,
+        () => isMounted.current
+          ? createCloudStateIfAbsent(userId, selectedState)
+          : Promise.reject(new Error('The account changed before migration was sent.')),
+      )
+      if (migrationResult.inserted && pending.legacySourcesToClear) {
+        try {
+          await clearLegacyAppStateSources(pending.legacySourcesToClear)
+        } catch (cleanupError) {
+          setCleanupNeedsRetry(true)
+          setSaveError(cleanupError instanceof Error ? cleanupError.message : 'Legacy data was retained because cleanup could not be verified.')
+        }
+      } else if (!migrationResult.inserted) {
+        setCleanupNeedsRetry(true)
+        setSaveError('A cloud row already existed, so it was kept unchanged. The local copies remain archived and were not cleared.')
+      }
+
+      const serializedCloud = JSON.stringify(migrationResult.state)
+      lastPersistedData.current = serializedCloud
+      lastLocalData.current = serializedCloud
+      setData(migrationResult.state)
+      setCloudState('confirmed')
+      setDataLoaded(true)
+      setPendingSourceChoice(null)
+      setLoadError('')
+    } catch (error) {
+      setSaveError(error instanceof Error ? error.message : 'The selected data could not be safely recovered.')
+    } finally {
+      if (isMounted.current) setIsResolvingSource(false)
+    }
+  }
+
+  const syncRecoveryCopy = async () => {
+    if (cloudState !== 'recovery-ready' || isSaving) return
+    const snapshot = data
+    setIsSaving(true)
+    setSaveError('')
+    try {
+      let localCopyError = ''
+      const result = await enqueueUserSave(
+        userId,
+        async () => {
+          if (!isMounted.current) throw new Error('The account changed before recovery sync was sent.')
+          try {
+            await saveUserAppState(userId, snapshot)
+          } catch (error) {
+            localCopyError = error instanceof Error ? error.message : 'The local recovery copy could not be refreshed.'
+          }
+          if (!isMounted.current) throw new Error('The account changed before recovery sync was sent.')
+          return createCloudStateIfAbsent(userId, snapshot)
+        },
+      )
+      if (!isMounted.current) return
+
+      if (result.inserted) {
+        if (localCopyError) setSaveError(`Recovery data reached Supabase, but ${localCopyError}`)
+        lastPersistedData.current = JSON.stringify(result.state)
+        lastLocalData.current = JSON.stringify(result.state)
+        setData(result.state)
+        setCloudState('confirmed')
+        setLoadError('')
+      } else {
+        lastPersistedData.current = JSON.stringify(result.state)
+        setData(result.state)
+        setCloudState('confirmed')
+        setLoadError(
+          `A cloud row appeared before recovery sync. Cloud data was kept; the local recovery copy was not uploaded.${localCopyError ? ` ${localCopyError}` : ''}`,
+        )
+      }
+    } catch (error) {
+      if (isMounted.current) {
+        setSaveError(error instanceof Error ? error.message : 'Recovery data could not be synced. The local copy was retained.')
+      }
+    } finally {
+      if (isMounted.current) setIsSaving(false)
+    }
+  }
+
+  const retryCloudLoad = async () => {
+    if (cloudState === 'recovered' || cloudState === 'recovery-ready') {
+      const currentSnapshot = data
+      try {
+        await enqueueUserSave(userId, () => saveUserAppState(userId, currentSnapshot))
+        if (!isMounted.current) return
+        lastLocalData.current = JSON.stringify(currentSnapshot)
+      } catch (error) {
+        if (isMounted.current) {
+          setSaveError(error instanceof Error ? error.message : 'The local recovery copy could not be saved.')
+        }
+        return
+      }
+    }
+    setLoadError('')
+    setLoadAttempt(attempt => attempt + 1)
+  }
+
+  if (pendingSourceChoice) {
+    const reviewingCloudConflict = pendingSourceChoice.purpose === 'cloud-conflict'
+    const selectingCloudVersion = reviewingCloudConflict && pendingSourceChoice.cloudChoiceStage
+    return (
+      <main className="auth-screen">
+        <section className="auth-card" aria-labelledby="source-choice-title">
+          <div className="auth-brand"><span><Sparkles size={18} /></span> DAYFOLIO</div>
+          <h1 id="source-choice-title">
+            {reviewingCloudConflict ? 'Cloud and recovery data differ' : 'Choose which copy wins conflicts'}
+          </h1>
+          <p className="auth-description">
+            {reviewingCloudConflict
+              ? selectingCloudVersion
+                ? 'Keeping the confirmed cloud copy does not apply local changes. Choosing the local recovery copy explicitly replaces the cloud data, but only if the cloud row has not changed since this review. Both copies are archived first.'
+                : 'The recovery stores disagree. Choose which local copy to review against confirmed cloud data. Nothing will be uploaded until you explicitly choose to replace the cloud copy.'
+              : 'These sources disagree, and no reliable timestamp identifies the newer edits. Non-conflicting records will be merged. Both original copies are preserved. Your selection applies only where records conflict.'}
+          </p>
+          {loadError && <p className="auth-message auth-error" role="alert">{loadError}</p>}
+          {saveError && <p className="auth-message auth-error" role="alert">{saveError}</p>}
+          <button
+            className="primary-button auth-submit"
+            disabled={isResolvingSource}
+            onClick={() => void resolveSourceChoice('indexedDb')}
+          >
+            {isResolvingSource
+              ? 'Preserving your data…'
+              : selectingCloudVersion
+                ? `Keep ${pendingSourceChoice.labels.indexedDb}`
+                : `Prefer ${pendingSourceChoice.labels.indexedDb}`}
+          </button>
+          <button
+            className="secondary-button auth-submit"
+            disabled={isResolvingSource}
+            onClick={() => void resolveSourceChoice('localStorage')}
+          >
+            {selectingCloudVersion
+              ? `Replace cloud with ${pendingSourceChoice.labels.localStorage}`
+              : `Prefer ${pendingSourceChoice.labels.localStorage}`}
+          </button>
+          {pendingSourceChoice.purpose === 'recovery' && (
+            <button className="auth-switch" onClick={retryCloudLoad}>Retry cloud load instead</button>
+          )}
+        </section>
+      </main>
+    )
+  }
+
+  if (!dataLoaded) {
+    return (
+      <main className="auth-screen">
+        <section className="auth-card" aria-live="polite">
+          <div className="auth-brand"><span><Sparkles size={18} /></span> DAYFOLIO</div>
+          {loadError
+            ? <>
+                <h1>Your data could not be loaded</h1>
+                <p className="auth-message auth-error" role="alert">{loadError}</p>
+              <button className="primary-button auth-submit" onClick={retryCloudLoad}>Retry</button>
+                <button className="auth-switch" onClick={() => void onSignOut()}>Sign out</button>
+              </>
+            : <p role="status">Loading your personal Dayfolio…</p>}
+        </section>
+      </main>
+    )
+  }
 
   const { today, greeting: greet, dayOfYear, todayLabel } = clock
   const todayMood = data.moods[today]?.mood
@@ -146,6 +1292,58 @@ function App() {
   const streak = calculateStreak(data.tasks, today)
 
   const resetData=()=>{ setData(demoData()); setToast('Demo data restored') }
+  const retrySave = () => {
+    forceSave.current = true
+    setSaveAttempt(attempt => attempt + 1)
+  }
+  const handleSignOut = async () => {
+    if (pendingSaveTimer.current !== null) {
+      window.clearTimeout(pendingSaveTimer.current)
+      pendingSaveTimer.current = null
+    }
+
+    if (dataLoaded) {
+      const snapshot = data
+      const serialized = JSON.stringify(snapshot)
+      let localCopyError = ''
+      setIsSaving(true)
+      try {
+        await enqueueUserSave(userId, async () => {
+          if (!isMounted.current) throw new Error('The account changed before sign-out could save your changes.')
+          try {
+            await saveUserAppState(userId, snapshot)
+          } catch (error) {
+            localCopyError = error instanceof Error ? error.message : 'The local recovery copy could not be saved.'
+          }
+          if (!isMounted.current) throw new Error('The account changed before sign-out could save your changes.')
+
+          if (cloudState === 'confirmed' && serialized !== lastPersistedData.current) {
+            await writeCloudState(userId, snapshot)
+          } else if (cloudState !== 'confirmed' && localCopyError) {
+            throw new Error(localCopyError)
+          }
+        })
+        if (!isMounted.current) return
+        if (cloudState === 'confirmed') {
+          if (serialized !== lastPersistedData.current) lastPersistedData.current = serialized
+          if (!localCopyError) lastLocalData.current = serialized
+        } else {
+          lastLocalData.current = serialized
+        }
+      } catch (error) {
+        if (isMounted.current) {
+          const message = error instanceof Error ? error.message : 'Your latest changes could not be safely saved.'
+          setSaveError(`Sign out paused to protect your changes. ${message}${localCopyError ? ` Local recovery also failed: ${localCopyError}` : ''}`)
+          setIsSaving(false)
+        }
+        return
+      }
+      if (isMounted.current) setIsSaving(false)
+    }
+
+    const error = await onSignOut()
+    if (error) setToast(`Sign out failed: ${error}`)
+  }
 
   return <div className="app-shell">
     <aside className="sidebar">
@@ -153,22 +1351,57 @@ function App() {
       <nav>{nav.map(([Icon,label]) => <button key={label} className={view===label?'active':''} onClick={()=>setView(label)}><Icon size={19}/><span>{label}</span></button>)}</nav>
       <div className="sidebar-bottom">
         <button className="checkin-button" onClick={()=>{setCheckInDate(today);setCheckIn(true)}}><Plus size={18}/> Daily check-in</button>
-        <div className="profile"><div className="avatar">{data.preferences.name.charAt(0).toUpperCase() || 'P'}</div><div><strong>{data.preferences.name}</strong><small>Blooming · {data.points} pts</small></div><MoreHorizontal size={18}/></div>
+        <div className="profile"><div className="avatar">{data.preferences.name.charAt(0).toUpperCase() || 'P'}</div><div><strong>{data.preferences.name}</strong><small>Blooming · {data.points} pts</small></div><MoreHorizontal size={18}/><button className="profile-sign-out" aria-label="Sign out" onClick={()=>void handleSignOut()}><LogOut size={16}/></button></div>
       </div>
     </aside>
 
     <main>
       <header className="topbar">
         <div className="mobile-brand"><Sparkles size={17}/> DAYFOLIO</div>
-        <div className="top-actions"><button className="icon-button"><Search size={18}/></button><button className="points-pill"><Flame size={16}/> {data.points} pts</button></div>
+        <div className="top-actions"><button className="icon-button"><Search size={18}/></button><button className="points-pill"><Flame size={16}/> {data.points} pts</button><button className="icon-button" aria-label="Sign out" onClick={()=>void handleSignOut()}><LogOut size={18}/></button></div>
       </header>
 
       <div className="page">
+        {cloudState === 'recovered' && (
+          <p className="auth-message auth-error" role="alert">
+            <strong>LOCAL RECOVERY COPY — NOT CONFIRMED IN SUPABASE.</strong>{' '}
+            {loadError} Cloud saves are paused. Your edits are saved only to this account’s local recovery copy.
+            {' '}<button type="button" className="auth-retry" onClick={retryCloudLoad}>Retry cloud load</button>
+          </p>
+        )}
+        {cloudState === 'recovery-ready' && (
+          <p className="auth-message auth-error" role="alert">
+            <strong>UNSYNCED RECOVERY COPY.</strong>{' '}
+            {loadError || 'Supabase confirmed that this account has no saved row.'} This copy has not been uploaded.
+            {' '}<button type="button" className="auth-retry" onClick={() => void syncRecoveryCopy()} disabled={isSaving}>Sync recovery copy</button>
+            {' '}<button type="button" className="auth-retry" onClick={retryCloudLoad}>Retry cloud load</button>
+          </p>
+        )}
+        {cloudState === 'confirmed' && loadError && (
+          <p className="auth-message auth-error" role="alert">{loadError}</p>
+        )}
+        {saveError && (
+          <p className="auth-message auth-error" role="alert">
+            {saveError}{' '}
+            <button
+              type="button"
+              className="auth-retry"
+              onClick={cleanupNeedsRetry ? retryCloudLoad : retrySave}
+            >
+              {cleanupNeedsRetry
+                ? 'Retry legacy cleanup'
+                : cloudState === 'recovered' || cloudState === 'recovery-ready'
+                  ? 'Retry local save'
+                  : 'Retry sync'}
+            </button>
+          </p>
+        )}
+        {isSaving && <p className="auth-message" role="status">Syncing your changes…</p>}
         {view==='Overview' && <Overview data={data} streak={streak} greet={greet} todayLabel={todayLabel} dayOfYear={dayOfYear} completion={completion} completedCount={completedCount} today={today} todayMood={todayMood} taskKeys={taskKeys} toggleTask={toggleTask} setView={setView}/>}
         {view==='Year in Pixels' && <YearPixels year={year} today={today} setYear={setYear} moods={data.moods} moodColors={data.preferences.moodColors} setCheckIn={(date:string)=>{setCheckInDate(date);setSelectedMood(data.moods[date]?.mood || 'Happy');setCheckIn(true)}}/>}
         {view==='My Trackers' && <Trackers data={data} setData={setData} today={today} openCreate={()=>setCreateTracker(true)}/>} 
         {view==='Goals & Challenges' && <Goals data={data} setData={setData} today={today} openCreate={()=>setCreateGoal(true)}/>} 
-        {view==='Daily Journal' && <Journal data={data} setData={setData} today={today}/>} 
+        {view==='Daily Journal' && <Journal data={data} setData={setData} today={today} setToast={setToast}/>}
         {view==='My Achievements' && <Achievements data={data}/>} 
         {view==='Growth Insights' && <Insights data={data}/>} 
         {view==='Settings' && <Settings data={data} setData={setData} resetData={resetData}/>} 
@@ -186,7 +1419,12 @@ function App() {
 }
 
 function Overview({data,greet,todayLabel,dayOfYear,completion,completedCount,today,todayMood,taskKeys,toggleTask,setView,streak}: any){
- const chart=[{d:'Mon',v:68},{d:'Tue',v:78},{d:'Wed',v:55},{d:'Thu',v:82},{d:'Fri',v:74},{d:'Sat',v:88},{d:'Sun',v:68}]
+ const chart=recentLocalDates(today,7).reverse().map((date:string)=>{
+   const mood=data.moods[date]?.mood
+   const moodScore={Amazing:100,Happy:80,Neutral:60,Sad:35,Stressed:20}[mood as 'Amazing'|'Happy'|'Neutral'|'Sad'|'Stressed']
+   const activityCount=Object.entries(data.tasks).filter(([key,done])=>done&&key.startsWith(date+'-')&&!key.endsWith('-awarded')).length
+   return {d:new Date(date+'T12:00:00').toLocaleDateString('en-US',{weekday:'short'}),v:moodScore??(activityCount?activityCount*25:0)}
+ })
  const taskMeta:any={water:['Drink water','8 glasses',Droplets],move:['Move your body','25 of 30 min',Footprints],study:['Study session','No entry yet',BookOpen],journal:['Write a journal','Private reflection',Heart]}
  return <>
   <div className="welcome-row"><div><p className="eyebrow">{todayLabel} · DAY {dayOfYear}</p><h1>{greet}, {data.preferences.name} <span>☀️</span></h1><p>Here's a gentle look at your day.</p></div><div className="streak"><Flame size={20}/><div><strong>{streak} day streak</strong><small>Keep your rhythm</small></div></div></div>
@@ -202,7 +1440,7 @@ function Metric({label,value,detail,icon:Icon,color}:any){return <div className=
 
 function YearPixels({year,today,setYear,moods,moodColors,setCheckIn}:any){
  const months=['January','February','March','April','May','June','July','August','September','October','November','December']
- return <><div className="section-heading"><div><p className="eyebrow">YOUR YEAR</p><h1>Year in Pixels</h1><p>Every day is a small part of the whole.</p></div><div className="year-switch"><button onClick={()=>setYear(year-1)}><ChevronLeft size={18}/></button><strong>{year}</strong><button onClick={()=>setYear(year+1)}><ChevronRight size={18}/></button></div></div><div className="pixels-layout"><div className="pixels-card card">{months.map((month,m)=>{const count=daysInMonth(year,m);return <div className="month-grid" key={month}><h3>{month.slice(0,3)}</h3><div className="month-squares">{Array.from({length:count},(_,i)=>{const key=`${year}-${String(m+1).padStart(2,'0')}-${String(i+1).padStart(2,'0')}`;const mood=moods[key]?.mood;return <button key={key} title={`${month} ${i+1}: ${mood||'Unrecorded'}`} className="pixel" style={{background:mood?moodColors[mood]:isFutureDateInCurrentMonth(key,today)?'#F1F0EA':'#ECEBE5'}} onClick={()=>setCheckIn(key)}><span>{i+1}</span></button>})}</div></div>})}</div><aside className="pixels-side"><div className="card legend-card"><h3>Mood palette</h3>{Object.entries(moodColors).map(([m,c])=><div className="legend-row" key={m}><span style={{background:c as string}}/><strong>{m}</strong><small>{Object.values(moods).filter((x:any)=>x.mood===m).length} days</small></div>)}</div><div className="card insight-card"><Sparkles size={18}/><div><strong>December looks brighter</strong><p>You recorded happier moods 18% more often this month.</p></div></div></aside></div></>
+ return <><div className="section-heading"><div><p className="eyebrow">YOUR YEAR</p><h1>Year in Pixels</h1><p>Every day is a small part of the whole.</p></div><div className="year-switch"><button onClick={()=>setYear(year-1)}><ChevronLeft size={18}/></button><strong>{year}</strong><button onClick={()=>setYear(year+1)}><ChevronRight size={18}/></button></div></div><div className="pixels-layout"><div className="pixels-card card">{months.map((month,m)=>{const count=daysInMonth(year,m);return <div className="month-grid" key={month}><h3>{month.slice(0,3)}</h3><div className="month-squares">{Array.from({length:count},(_,i)=>{const key=`${year}-${String(m+1).padStart(2,'0')}-${String(i+1).padStart(2,'0')}`;const mood=moods[key]?.mood;return <button key={key} title={`${month} ${i+1}: ${mood||'Unrecorded'}`} className="pixel" style={{background:mood?moodColors[mood]:isFutureDateInCurrentMonth(key,today)?'#F1F0EA':'#ECEBE5'}} onClick={()=>setCheckIn(key)}><span>{i+1}</span></button>})}</div></div>})}</div><aside className="pixels-side"><div className="card legend-card"><h3>Mood palette</h3>{Object.entries(moodColors).map(([m,c])=><div className="legend-row" key={m}><span style={{background:c as string}}/><strong>{m}</strong><small>{Object.values(moods).filter((x:any)=>x.mood===m).length} days</small></div>)}</div><div className="card insight-card"><Sparkles size={18}/><div><strong>{Object.keys(moods).length?`${Object.keys(moods).length} recorded days`:'No records yet'}</strong><p>{Object.keys(moods).length?'Your pixels reflect the emotions you actually recorded.':'Start a check-in to begin your emotional year.'}</p></div></div></aside></div></>
 }
 
 function Trackers({data,setData,today,openCreate}:any){
@@ -221,18 +1459,46 @@ function Goals({data,setData,today,openCreate}:any){
  return <><div className="section-heading"><div><p className="eyebrow">GROW WITH INTENTION</p><h1>Goals & Challenges</h1><p>Small promises, kept with kindness.</p></div><button className="primary-button" onClick={openCreate}><Plus size={17}/> New goal</button></div><div className="goal-grid">{data.goals.map((g:Goal)=>{const count=completedCount(g);const pct=Math.min(100,Math.round(count/g.target*100));const goalDates=recentLocalDates(today,Math.min(g.target,14));return <div className="goal-card card" key={g.id}><div className="goal-card-top"><div className="goal-badge"><Target size={20}/></div><div className="card-actions"><button onClick={()=>setEditing(g)} aria-label={`Edit ${g.title}`}><SlidersHorizontal size={15}/></button><button onClick={()=>remove(g.id)} aria-label="Delete goal"><Trash2 size={15}/></button></div></div><p className="eyebrow">{g.category}</p><h2>{g.title}</h2><div className="goal-stat"><strong>{count}</strong><span>of {g.target} completed days</span></div><div className="progress"><span style={{width:`${pct}%`}}/></div><div className="challenge-dates">{goalDates.map((key:string)=> <button key={key} title={key} className={g.completed[key]?'goal-day done':'goal-day'} onClick={()=>toggle(g.id,key)}>{g.completed[key]?<Check size={12}/>:Number(key.slice(-2))}</button>)}</div><div className="goal-footer"><span>{pct}% complete</span><button className={g.completed[today]?'goal-done':'goal-open'} onClick={()=>toggle(g.id,today)}>{g.completed[today]?<><Check size={16}/> Complete</>:<><Plus size={16}/> Mark done</>}</button></div></div>})}</div>{editing&&<CreateGoalModal close={()=>setEditing(null)} initial={editing} add={(updated:Goal)=>{setData((d:AppData)=>({...d,goals:d.goals.map(g=>g.id===updated.id?updated:g)}));setEditing(null)}}/>}</>
 }
 
-function Journal({data,setData,today}:any){
+function Journal({data,setData,today,setToast}:any){
  const [query,setQuery]=useState('')
  const [selectedDate,setSelectedDate]=useState(today)
- const entry=data.journals[selectedDate]||{text:'',gratitude:'',highlight:''}
- const update=(field:keyof JournalEntry,value:string)=>setData((d:AppData)=>({...d,journals:{...d.journals,[selectedDate]:{...(d.journals[selectedDate]||{text:'',gratitude:'',highlight:''}),[field]:value}}}))
- const save=()=>setData((d:AppData)=>{const key=selectedDate+'-journal-awarded';const already=d.tasks[key];return {...d,tasks:{...d.tasks,[selectedDate+'-journal']:true,[key]:true},points:already?d.points:d.points+5}})
- const remove=()=>setData((d:AppData)=>{const journals:{[key:string]:JournalEntry}={...d.journals};delete journals[selectedDate];return {...d,journals}})
- const dates=Object.keys(data.journals).filter(k=>k!==today).filter(k=>JSON.stringify(data.journals[k]).toLowerCase().includes(query.toLowerCase())).reverse()
- return <><div className="section-heading"><div><p className="eyebrow">PRIVATE & PERSONAL</p><h1>Daily Journal</h1><p>{formatLocalDate(selectedDate)}</p></div><div className="journal-actions"><button className="secondary-button" onClick={remove}><Trash2 size={15}/> Delete</button><button className="primary-button" onClick={save}><Check size={17}/> Save entry</button></div></div><div className="journal-layout"><section className="card journal-editor"><div className="journal-label"><Lock size={14}/> Private entry</div><textarea aria-label="Journal text" value={entry?.text||''} onChange={e=>update('text',e.target.value)} placeholder="Write freely... What is on your mind today?"/><div className="guided"><label><span>I'm grateful for</span><input aria-label="Gratitude" value={entry?.gratitude||''} onChange={e=>update('gratitude',e.target.value)} placeholder="Three small things..."/></label><label><span>Today's highlight</span><input aria-label="Highlight" value={entry?.highlight||''} onChange={e=>update('highlight',e.target.value)} placeholder="A moment worth remembering..."/></label></div></section><aside className="journal-aside"><div className="card prompt-card"><Sparkles size={18}/><p className="eyebrow">A GENTLE PROMPT</p><h3>What made you feel most yourself today?</h3><button onClick={()=>update('text',(entry?.text?'':'')+'What made me feel most myself today was ')}>Use prompt</button></div><div className="card past-card"><div className="past-heading"><h3>Past reflections</h3><Search size={14}/></div><input className="journal-search" aria-label="Search journal" value={query} onChange={e=>setQuery(e.target.value)} placeholder="Search entries"/> {dates.map(k=><button key={k} onClick={()=>setSelectedDate(k)}><CalendarDays size={15}/><span>{k}<small>{data.journals[k]?.text?.slice(0,28)||'A quiet entry'}...</small></span></button>)}</div></aside></div></>
+ const [draft, setDraft]=useState<JournalEntry | null>(null)
+ const entry=draft || data.journals[selectedDate] || { id:'', text:'', gratitude:'', highlight:'', createdAt:'', updatedAt:'' }
+ const update=(field:keyof JournalEntry,value:string)=>{
+   const now=new Date().toISOString()
+   const next={...entry,[field]:value,id:entry.id || `journal-${crypto.randomUUID?.() || Date.now()}`,createdAt:entry.createdAt || now,updatedAt:now}
+   setDraft(next)
+ }
+ const save=()=>{
+   if (!entry.text.trim() && !entry.gratitude.trim() && !entry.highlight.trim()) return
+   setData((d:AppData)=>{
+     const now=new Date().toISOString()
+     const key=selectedDate+'-journal-awarded'
+     const already=d.tasks[key]
+     const saved={...entry,id:entry.id || `journal-${crypto.randomUUID?.() || Date.now()}`,createdAt:entry.createdAt || now,updatedAt:now}
+     return {...d,journals:{...d.journals,[selectedDate]:saved},tasks:{...d.tasks,[selectedDate+'-journal']:true,[key]:true},points:already?d.points:d.points+5}
+   })
+   setDraft({id:'',text:'',gratitude:'',highlight:'',createdAt:'',updatedAt:''})
+   setSelectedDate(today)
+   setToast('Journal entry saved')
+ }
+ const remove=()=>{
+   if (!data.journals[selectedDate]) return
+   if (!window.confirm('Delete this journal entry? This cannot be undone.')) return
+   setData((d:AppData)=>{const journals={...d.journals};delete journals[selectedDate];return {...d,journals}})
+   setDraft(null)
+   setSelectedDate(today)
+   setToast('Journal entry deleted')
+ }
+ const dates=Object.keys(data.journals).filter(k=>JSON.stringify(data.journals[k]).toLowerCase().includes(query.toLowerCase())).sort((a,b)=>b.localeCompare(a))
+ const createNew=()=>{setDraft({id:'',text:'',gratitude:'',highlight:'',createdAt:'',updatedAt:''});setSelectedDate(today)}
+ return <><div className="section-heading"><div><p className="eyebrow">PRIVATE & PERSONAL</p><h1>Daily Journal</h1><p>{formatLocalDate(selectedDate)}</p></div><div className="journal-actions">{data.journals[selectedDate]&&<button className="secondary-button" onClick={remove}><Trash2 size={15}/> Delete</button>}<button className="secondary-button" onClick={createNew}><Plus size={15}/> New entry</button><button className="primary-button" disabled={!entry.text.trim()&&!entry.gratitude.trim()&&!entry.highlight.trim()} onClick={save}><Check size={17}/> Save entry</button></div></div><div className="journal-layout"><section className="card journal-editor"><div className="journal-label"><Lock size={14}/> Private entry</div><textarea aria-label="Journal text" value={entry.text||''} onChange={e=>update('text',e.target.value)} placeholder="Write freely... What is on your mind today?"/><div className="guided"><label><span>I'm grateful for</span><input aria-label="Gratitude" value={entry.gratitude||''} onChange={e=>update('gratitude',e.target.value)} placeholder="Three small things..."/></label><label><span>Today's highlight</span><input aria-label="Highlight" value={entry.highlight||''} onChange={e=>update('highlight',e.target.value)} placeholder="A moment worth remembering..."/></label></div></section><aside className="journal-aside"><div className="card prompt-card"><Sparkles size={18}/><p className="eyebrow">A GENTLE PROMPT</p><h3>What made you feel most yourself today?</h3><button onClick={()=>update('text',(entry.text?'':'')+'What made me feel most myself today was ')}>Use prompt</button></div><div className="card past-card"><div className="past-heading"><h3>Saved reflections</h3><Search size={14}/></div><input className="journal-search" aria-label="Search journal" value={query} onChange={e=>setQuery(e.target.value)} placeholder="Search entries"/> {dates.length?dates.map(k=><button key={k} onClick={()=>{setDraft(null);setSelectedDate(k)}}><CalendarDays size={15}/><span>{formatLocalDate(k)}<small>{data.journals[k]?.text?.slice(0,28)||data.journals[k]?.highlight?.slice(0,28)||'A quiet entry'}...</small></span></button>):<div className="empty-state">No journal entries yet. Write one above.</div>}</div></aside></div></>
 }
 
-function Achievements({data}:any){const items=[['First Step','Your first completed activity','🌱',data.points>0],['Growing','7-day streak','🌿',true],['Consistent','30-day streak','🌳',false],['Flourishing','60-day streak','🌸',false],['Unstoppable','100-day streak','🔥',false],['Goal Getter','Complete your first goal','🎯',false]];return <><div className="section-heading"><div><p className="eyebrow">YOUR LITTLE WINS</p><h1>Achievements</h1><p>Growth deserves to be celebrated.</p></div><div className="points-big"><Sparkles size={18}/><strong>{data.points}</strong><span>Bloom Points</span></div></div><div className="badge-grid">{items.map(([name,desc,icon,earned]:any)=><motion.div whileHover={{y:-4}} className={`badge-card card ${earned?'earned':'locked'}`} key={name}><div className="badge-emoji">{icon}</div><h3>{name}</h3><p>{desc}</p>{earned?<span className="earned-label"><Check size={13}/> Earned</span>:<span className="locked-label"><Lock size={13}/> Keep growing</span>}</motion.div>)}</div></>
+function Achievements({data}:any){
+ const icons=['🌱','🌿','🌳','🌸','🔥','📔','💜','🤝']
+ const codes=Object.keys(achievementDefinitions)
+ return <><div className="section-heading"><div><p className="eyebrow">YOUR LITTLE WINS</p><h1>Achievements</h1><p>Growth deserves to be celebrated.</p></div><div className="points-big"><Sparkles size={18}/><strong>{data.points}</strong><span>Bloom Points</span></div></div><div className="badge-grid">{codes.map((code,index)=>{const item=achievementDefinitions[code as keyof typeof achievementDefinitions];const unlock=data.achievements?.[code];return <motion.div whileHover={{y:-4}} className={`badge-card card ${unlock?'earned':'locked'}`} key={code}><div className="badge-emoji">{icons[index]}</div><h3>{item.title}</h3><p>{item.description}</p>{unlock?<span className="earned-label"><Check size={13}/> Earned {new Date(unlock.earnedAt).toLocaleDateString()}</span>:<span className="locked-label"><Lock size={13}/> Keep growing</span>}</motion.div>})}</div></>
 }
 
 function Insights({data}:any){
@@ -255,9 +1521,9 @@ function Insights({data}:any){
  function Settings({data,setData,resetData}:any){
  const updatePrefs=(patch:Partial<Preferences>)=>setData((d:AppData)=>({...d,preferences:{...d.preferences,...patch}}))
  const setMoodColor=(mood:string,color:string)=>setData((d:AppData)=>({...d,preferences:{...d.preferences,moodColors:{...d.preferences.moodColors,[mood]:color}}}))
- const themes=['Ivory','Sage','Lavender','Midnight'] as const
+ const themes=['Midnight','Ivory','Lavender'] as const
  return <><div className="section-heading"><div><p className="eyebrow">MAKE IT YOURS</p><h1>Settings</h1><p>Shape DAYFOLIO to feel like you.</p></div></div><div className="settings-layout">
- <section className="card settings-card"><h2>Profile</h2><div className="setting-row"><div><strong>Name</strong><small>How you appear in DAYFOLIO</small></div><input aria-label="Profile name" value={data.preferences.name} onChange={e=>updatePrefs({name:e.target.value})}/></div><div className="setting-row"><div><strong>Private data</strong><small>Everything is stored only on this device</small></div><Lock size={18}/></div></section>
+ <section className="card settings-card"><h2>Profile</h2><div className="setting-row"><div><strong>Name</strong><small>How you appear in DAYFOLIO</small></div><input aria-label="Profile name" value={data.preferences.name} onChange={e=>updatePrefs({name:e.target.value})}/></div><div className="setting-row"><div><strong>Private data</strong><small>Your data is synced to your account</small></div><Lock size={18}/></div></section>
  <section className="card settings-card"><h2>Appearance</h2><div className="setting-row theme-row"><div><strong>Theme</strong><small>{data.preferences.theme}</small></div><div className="theme-options">{themes.map(theme=><button key={theme} aria-label={`${theme} theme`} className={data.preferences.theme===theme?'selected':''} onClick={()=>updatePrefs({theme})}>{theme}</button>)}</div></div><div className="setting-row"><div><strong>Accent colour</strong><small>Used throughout the interface</small></div><input aria-label="Accent colour" type="color" value={data.preferences.accent} onChange={e=>updatePrefs({accent:e.target.value})}/></div><div className="setting-row mood-colors"><div><strong>Mood colours</strong><small>Personalise your year in pixels</small></div><div>{Object.entries(data.preferences.moodColors).map(([mood,color])=><label key={mood}>{mood}<input aria-label={`${mood} mood colour`} type="color" value={color as string} onChange={e=>setMoodColor(mood,e.target.value)}/></label>)}</div></div></section>
  <section className="card settings-card danger"><h2>Data</h2><div className="setting-row"><div><strong>Reset demo data</strong><small>Restore the original sample experience</small></div><button onClick={resetData}><RotateCcw size={15}/> Reset</button></div></section></div></>
 }
